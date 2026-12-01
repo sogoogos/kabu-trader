@@ -28,6 +28,12 @@ from .earnings_tracker import EarningsTracker
 from .corporate_actions import CorporateActionsTracker
 from .paper_trader import PaperTrader
 
+# Midday break with no continuous trading, per market (local time). A MKT
+# order sent inside it sits PreSubmitted until the afternoon open auction, so
+# the fill poll times out and the BUY is booked at the stale signal price.
+# Override with monitor.lunch_break = ["HH:MM", "HH:MM"], or null to disable.
+_DEFAULT_LUNCH_BREAK = {"JP": ("11:30", "12:30")}
+
 
 class Monitor:
     """Real-time monitor that watches stocks and generates alerts."""
@@ -243,6 +249,23 @@ class Monitor:
             return False
 
         return start <= now <= end
+
+    def _is_lunch_break(self) -> bool:
+        """True inside the market's midday break (TSE 11:30-12:30 by default).
+
+        New BUYs are deferred here (see _execute_paper_trades); exits are not,
+        since a queued MKT sell at the afternoon open is still the fastest way
+        out of a position that hit its stop.
+        """
+        window = self.monitor_config.get(
+            "lunch_break", _DEFAULT_LUNCH_BREAK.get(self.market_name))
+        if not window:
+            return False
+        now = datetime.now(self.tz)
+        (sh, sm), (eh, em) = (map(int, t.split(":")) for t in window)
+        start = now.replace(hour=sh, minute=sm, second=0, microsecond=0)
+        end = now.replace(hour=eh, minute=em, second=0, microsecond=0)
+        return start <= now < end
 
     def _is_watchdog_window(self) -> bool:
         """True during the broker watchdog window: 30 min before trading start
@@ -1023,9 +1046,16 @@ class Monitor:
         for action in sl_tp_actions:
             self._notify_exit_action(action)
 
-        # Process signals
+        # Process signals. During the midday break new BUYs (and rotations,
+        # which end in a BUY) wait for the afternoon session — an order sent
+        # now can't fill until the open auction (1878.T/2124.T, 2026-12-01).
+        lunch = self._is_lunch_break()
+        if lunch and any(a["signal"] in ("STRONG_BUY", "BUY") for a in self.alerts):
+            self.console.print("[dim]Lunch break — new BUYs deferred to the afternoon session[/dim]")
         for alert in self.alerts:
             ticker = alert["ticker"]
+            if lunch and alert["signal"] in ("STRONG_BUY", "BUY"):
+                continue
             price = price_dict.get(ticker, 0)
             if price <= 0:
                 continue

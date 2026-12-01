@@ -140,6 +140,8 @@ class LiveBuyRecordsFillTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             broker = mock.MagicMock()
             broker.place_order.return_value = order_result
+            broker.get_account_summary.return_value = {"AvailableFunds": 1e9}
+            broker.get_orders.return_value = []
             t = _trader(tmp)
             t.live_broker = broker
             trade = t._buy("6762.T", "TDK", 3353.0, 4, [], "2026-10-09 09:17:33")
