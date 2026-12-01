@@ -89,6 +89,8 @@ class Position:
 
 
 _BROKER_OK_STATUSES = {"filled", "submitted", "presubmitted", "pendingsubmit"}
+# Accepted by the broker but not (fully) filled yet — still reserving cash.
+_BROKER_WORKING_STATUSES = {"submitted", "presubmitted", "pendingsubmit", "apipending"}
 
 
 def _broker_status_ok(status: str) -> bool:
@@ -181,6 +183,12 @@ class PaperTrader:
         # fraction above the signal price; downsize (US, lot=1) or skip (JP,
         # lot=100) otherwise.
         self.live_buy_price_buffer_pct = config.get("live_buy_price_buffer_pct", 0.05)
+        # ticker -> date (YYYY-MM-DD) of a live BUY the broker rejected. The
+        # signal re-fires every ~6 min cycle and a cash shortfall rarely clears
+        # intraday, so a reject used to repeat — with a LINE+email alert each
+        # time — until the close (2317.T, 2026-12-01). Skip that ticker for the
+        # rest of the day instead; in-memory only, so a restart allows one retry.
+        self._buy_rejected_on: Dict[str, str] = {}
 
         if state_dir:
             state_path = Path(state_dir)
@@ -495,6 +503,43 @@ class PaperTrader:
             return 0.0
         return max(value * self.commission_rate, self.commission_min)
 
+    def _live_buy_budget(self) -> float:
+        """Cash a new live BUY can use: the lower of local cash and what the
+        broker will actually let us spend.
+
+        Local cash can sit above the broker's spendable cash. It credits JP
+        dividends at the ex-date while IBKR pays them ~2-3 months later, and
+        an order still working at the broker (e.g. queued over the TSE lunch
+        break) is booked locally at the signal price while IBKR reserves it at
+        its market-order price cap (~+5%). Either gap let a BUY pass the local
+        check and then bounce at the broker (2317.T, 2026-12-01). Fail-open to
+        local cash if the broker can't be queried.
+        """
+        cash = self.cash
+        try:
+            available = self.live_broker.get_account_summary().get("AvailableFunds")
+            available = float(available)
+        except Exception as e:
+            print(f"Live BUY budget: broker AvailableFunds unavailable ({e}); using local cash")
+            return cash
+        try:
+            orders = self.live_broker.get_orders() or []
+        except Exception as e:
+            print(f"Live BUY budget: broker orders unavailable ({e}); ignoring working orders")
+            orders = []
+        reserved = 0.0
+        for o in orders:
+            if (o.get("side") or "").upper() != "BUY":
+                continue
+            if (o.get("status") or "").lower() not in _BROKER_WORKING_STATUSES:
+                continue
+            pos = self.positions.get(o.get("ticker", ""))
+            remaining = int(o.get("remaining") or 0)
+            if pos is None or remaining <= 0:
+                continue  # not ours / nothing left — can't price it
+            reserved += remaining * pos.entry_price * (1 + self.live_buy_price_buffer_pct)
+        return min(cash, available - reserved)
+
     def _buy(self, ticker: str, name: str, price: float, score: int,
              reasons: List[str], timestamp: str,
              atr: Optional[float] = None) -> Optional[dict]:
@@ -519,6 +564,10 @@ class PaperTrader:
                     if days_since < self.reentry_cooldown_days:
                         return None
 
+        today = timestamp[:10]
+        if self._buy_rejected_on.get(ticker) == today:
+            return None
+
         position_value = min(
             self.initial_capital * self.position_size_pct,
             self.cash,
@@ -539,18 +588,19 @@ class PaperTrader:
         # is not actionable), so skip quietly and wait for more cash or a
         # cheaper candidate. No alert: nothing was sent to the broker.
         if self.live_broker is not None:
+            budget = self._live_buy_budget()
             padded_price = price * (1 + self.live_buy_price_buffer_pct)
             affordable = int(
-                self.cash / (padded_price * (1 + self.commission_rate)) / lot
+                budget / (padded_price * (1 + self.commission_rate)) / lot
             ) * lot
             if affordable < shares:
                 if affordable < lot:
                     print(f"Live BUY {ticker}: skipped — {shares} shares @¥{price:,.2f} "
-                          f"won't fit cash ¥{self.cash:,.2f} with "
+                          f"won't fit cash ¥{budget:,.2f} with "
                           f"{self.live_buy_price_buffer_pct:.0%} price buffer")
                     return None
                 print(f"Live BUY {ticker}: downsized {shares} → {affordable} shares "
-                      f"to fit cash ¥{self.cash:,.2f} with "
+                      f"to fit cash ¥{budget:,.2f} with "
                       f"{self.live_buy_price_buffer_pct:.0%} price buffer")
                 shares = affordable
                 cost = price * shares
@@ -565,13 +615,19 @@ class PaperTrader:
                     ticker=ticker, side="BUY", shares=shares, order_type="MKT",
                 )
             except Exception as e:
-                print(f"Live BUY rejected for {ticker}: {e}")
-                self._alert_order_failure("BUY", ticker, str(e))
+                print(f"Live BUY rejected for {ticker}: {e} — not retrying today")
+                self._buy_rejected_on[ticker] = today
+                self._alert_order_failure(
+                    "BUY", ticker, f"{e}\n(no further {ticker} BUY attempts today)")
                 return None
             if not _broker_status_ok(order_result.get("status", "")):
                 status = order_result.get("status")
-                print(f"Live BUY {status} for {ticker} — local state not updated")
-                self._alert_order_failure("BUY", ticker, f"status={status}")
+                print(f"Live BUY {status} for {ticker} — local state not updated; "
+                      f"not retrying today")
+                self._buy_rejected_on[ticker] = today
+                self._alert_order_failure(
+                    "BUY", ticker,
+                    f"status={status}\n(no further {ticker} BUY attempts today)")
                 return None
             # Prefer the broker's actual fill data over the signal-time daily
             # close so the ledger reflects what really happened. Fall back to

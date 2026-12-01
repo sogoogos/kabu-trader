@@ -424,11 +424,22 @@ class IBKRWebAPIBroker:
 
     def get_orders(self) -> list[dict]:
         client = self._ensure()
-        with self._lock:
-            res = client.live_orders(account_id=self.account_id)
-        data = res.data if hasattr(res, "data") else res
-        # live_orders returns {"orders": [...]} or a bare list.
-        orders = data.get("orders") if isinstance(data, dict) else data
+
+        def _fetch():
+            with self._lock:
+                res = client.live_orders(account_id=self.account_id)
+            data = res.data if hasattr(res, "data") else res
+            # live_orders returns {"orders": [...]} or a bare list.
+            return data.get("orders") if isinstance(data, dict) else data
+
+        orders = _fetch()
+        if not orders:
+            # /iserver/account/orders answers the first call of a session with
+            # an empty list while it starts the subscription; the real list
+            # comes on the next call. Without the retry, working orders were
+            # reported as "No working orders" (2026-12-01).
+            time.sleep(1.0)
+            orders = _fetch()
         out = []
         for o in (orders or []):
             total = int(float(o.get("totalSize") or o.get("quantity") or 0) or 0)
