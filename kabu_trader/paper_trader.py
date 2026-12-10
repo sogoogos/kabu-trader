@@ -222,6 +222,9 @@ class PaperTrader:
         # in the TSE lunch break legitimately waits up to an hour for the
         # afternoon auction. 0 disables the alert.
         self.pending_order_alert_minutes = config.get("pending_order_alert_minutes", 60)
+        # ticker -> date of the last "SELL blocked: not held at broker" alert
+        # (one per ticker per day; in-memory, so a restart may repeat it once).
+        self._not_held_alerted: Dict[str, str] = {}
 
         if state_dir:
             state_path = Path(state_dir)
@@ -849,42 +852,82 @@ class PaperTrader:
 
         # Live order routing — same pattern as _buy.
         if self.live_broker is not None:
-            # If the broker doesn't hold this position, the SELL would open
-            # an unintended short. Skip the broker call and keep local-only
-            # bookkeeping in sync (these are legacy positions opened before
-            # the broker was wired in).
+            # Fail closed when the broker does not report the position: keep
+            # it and alert. This used to delete it locally without sending an
+            # order ("local-only close", meant for positions opened before
+            # the broker was wired in) — on a stale or empty positions reply
+            # a stop-loss became a bookkeeping-only close and the shares
+            # stayed at the broker, untracked and unprotected.
             try:
-                broker_positions = {p["ticker"] for p in self.live_broker.get_positions()}
+                held = self._broker_shares(ticker)
             except Exception as e:
                 print(f"Could not query broker positions before SELL {ticker}: {e}")
                 return None
-            if ticker not in broker_positions:
-                print(f"Skipping live SELL for {ticker} (not held at broker) — local-only close")
-            else:
-                if self._order_blocked("SELL", ticker):
-                    return None
-                try:
-                    order_result = self.live_broker.place_order(
-                        ticker=ticker, side="SELL", shares=pos.shares, order_type="MKT",
-                    )
-                except Exception as e:
-                    print(f"Live SELL rejected for {ticker}: {e}")
-                    self._alert_order_failure("SELL", ticker, str(e))
-                    return None
-                if not _broker_status_ok(order_result.get("status", "")):
-                    status = order_result.get("status")
-                    print(f"Live SELL {status} for {ticker} — local state not updated")
-                    self._apply_live_order_result(
-                        "SELL", ticker, pos.shares, price, order_result, timestamp,
-                        {"reason": reason})
-                    self._alert_order_failure("SELL", ticker, f"status={status}")
-                    return None
-                return self._apply_live_order_result(
+            if held <= 0:
+                self._alert_not_held(ticker, pos.shares, reason, timestamp)
+                return None
+            if self._order_blocked("SELL", ticker):
+                return None
+            try:
+                order_result = self.live_broker.place_order(
+                    ticker=ticker, side="SELL", shares=pos.shares, order_type="MKT",
+                )
+            except Exception as e:
+                print(f"Live SELL rejected for {ticker}: {e}")
+                self._alert_order_failure("SELL", ticker, str(e))
+                return None
+            if not _broker_status_ok(order_result.get("status", "")):
+                status = order_result.get("status")
+                print(f"Live SELL {status} for {ticker} — local state not updated")
+                self._apply_live_order_result(
                     "SELL", ticker, pos.shares, price, order_result, timestamp,
                     {"reason": reason})
+                self._alert_order_failure("SELL", ticker, f"status={status}")
+                return None
+            return self._apply_live_order_result(
+                "SELL", ticker, pos.shares, price, order_result, timestamp,
+                {"reason": reason})
 
         return self._book_sell(ticker, price, pos.shares, reason, timestamp,
                                self._commission(price * pos.shares))
+
+    def _broker_shares(self, ticker: str) -> int:
+        """Shares of `ticker` the broker reports. Raises if it can't be read.
+
+        The default positions read is cached at IBKR (stale or empty right
+        after a fill), so a ticker missing from it is re-read uncached
+        (get_position_shares) before the broker is taken to not hold it.
+        """
+        rows = self.live_broker.get_positions() or []
+        held = sum(int(p.get("shares") or 0) for p in rows if p.get("ticker") == ticker)
+        if held > 0:
+            return held
+        fresh = getattr(self.live_broker, "get_position_shares", None)
+        if callable(fresh):
+            try:
+                return int(fresh(ticker))
+            except Exception as e:
+                print(f"Uncached broker position read for {ticker} failed: {e}")
+        return held
+
+    def _alert_not_held(self, ticker: str, shares: int, reason: str,
+                        timestamp: str) -> None:
+        """Alert (once per ticker per day) that a SELL was not sent because
+        the broker does not report the position the ledger holds."""
+        today = timestamp[:10]
+        print(f"Live SELL {ticker} ({reason}) not sent: broker reports no position "
+              f"(ledger holds {shares}); local position kept")
+        if self._not_held_alerted.get(ticker) == today:
+            return
+        self._not_held_alerted[ticker] = today
+        self._alert_live(
+            f"Live SELL blocked, not held at broker: {ticker}",
+            f"{reason} SELL for {ticker} was NOT sent: the ledger holds {shares} "
+            f"shares but the broker reports none (cached and uncached reads). "
+            f"The local position is kept and re-checked every cycle. If the "
+            f"shares are really gone, remove {ticker} from the ledger by hand; "
+            f"if they are at the broker, check the position feed. "
+            f"(No repeat of this alert today.)")
 
     def _book_sell(self, ticker: str, price: float, shares: int, reason: str,
                    timestamp: str, commission: float) -> Optional[dict]:
