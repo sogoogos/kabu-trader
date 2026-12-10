@@ -100,6 +100,9 @@ class Monitor:
         self._last_gap_alert_date: str = ""  # YYYY-MM-DD of last pre-open gap-risk check
         self._last_sunday_reminder_date: str = ""  # YYYY-MM-DD of last Sunday reminder sent
         self._last_actions_check: float = 0  # timestamp of last corporate-actions check
+        # time.monotonic() of the last exit check (see _fast_stop_tick).
+        self._last_fast_stop: float = 0.0
+        self._in_fast_stop: bool = False
         self._last_retrain_week: int = -1  # ISO week number of last retrain
         self._seen_headlines: set = set()  # track seen news headlines
         self.paper_trader: Optional[PaperTrader] = None
@@ -376,7 +379,8 @@ class Monitor:
             return
 
         self.console.print("[bold]Refreshing news sentiment via GPT...[/bold]")
-        sentiment_data = self.llm.analyze_multiple(self.watchlist, self.names)
+        sentiment_data = self.llm.analyze_multiple(
+            self.watchlist, self.names, on_progress=self._fast_stop_tick)
         self.strategy.set_sentiment_data(sentiment_data)
         self._last_sentiment_time = now
         self.console.print(
@@ -396,7 +400,8 @@ class Monitor:
             return
 
         self.console.print("[bold]Refreshing earnings-day gaps...[/bold]")
-        earnings_data = self.earnings.refresh_all(self.watchlist)
+        earnings_data = self.earnings.refresh_all(
+            self.watchlist, on_progress=self._fast_stop_tick)
         self.strategy.set_earnings_data(earnings_data)
         self._last_earnings_time = now
         self.console.print(
@@ -624,6 +629,7 @@ class Monitor:
         news_by_ticker = fetch_market_news(self.market_name, self.names, self.aliases)
 
         for ticker, news in news_by_ticker.items():
+            self._fast_stop_tick()
             new_headlines = []
 
             for item in news:
@@ -840,9 +846,16 @@ class Monitor:
     def _analyze_signals(self):
         """Fetch recent data and analyze signals for all watchlist stocks."""
         self.alerts = []
+        # Each step below can take minutes (cold-start sentiment / earnings
+        # refreshes, the 400-ticker fetch); exits are checked between and
+        # inside them via _fast_stop_tick so they are not held for the whole
+        # cycle.
         self._refresh_sentiment()
+        self._fast_stop_tick()
         self._refresh_earnings()
+        self._fast_stop_tick()
         self._refresh_rates()
+        self._fast_stop_tick()
         self._check_corporate_actions()
         # Ichimoku Senkou_B is rolling(52).max().shift(26) — needs 78 non-NaN
         # bars before the latest. days=60 (~40 trading days) leaves Senkou_A/B
@@ -855,8 +868,10 @@ class Monitor:
         self.strategy.set_benchmark_data(benchmark_df)
         self._evaluate_market_regime(benchmark_df)
         data = self.fetcher.fetch_multiple(self.watchlist, days=180, interval="1d")
+        self._fast_stop_tick()
 
         for ticker, df in data.items():
+            self._fast_stop_tick()
             if len(df) < 30:
                 continue
             signal = self.strategy.get_latest_signal(df, ticker)
@@ -1015,6 +1030,34 @@ class Monitor:
             self.console.print(f"[yellow]Fast stop-check: {ticker} fetch failed: {e}[/yellow]")
         return None, ""
 
+    def _fast_stop_tick(self):
+        """Run the exit check from inside a long step of the full cycle.
+
+        The fast-stop loop otherwise runs only in the sleep between full
+        cycles, so everything a cycle does before trading — a cold-start
+        earnings refresh alone sleeps 2 s per ticker, 13+ min for 400 — held
+        every stop-loss, take-profit and trailing exit. Long loops call this
+        between items; it runs _run_fast_stop_check at most once per
+        fast_stop_interval_seconds (and, like that check, only in trading
+        hours). Same thread as the cycle on purpose: the ledger is never
+        changed concurrently. A failure is logged and does not abort the
+        step that called it.
+        """
+        fast = self.monitor_config.get("fast_stop_interval_seconds", 0)
+        if not fast or self._in_fast_stop:
+            return
+        now = time.monotonic()
+        if now - self._last_fast_stop < fast:
+            return
+        self._last_fast_stop = now
+        self._in_fast_stop = True
+        try:
+            self._run_fast_stop_check()
+        except Exception as e:  # noqa: BLE001 - never break the refresh
+            self.console.print(f"[yellow]Fast stop-check during refresh failed: {e}[/yellow]")
+        finally:
+            self._in_fast_stop = False
+
     def _sleep_with_fast_stops(self, interval):
         """Sleep `interval` seconds, running _run_fast_stop_check every
         `fast_stop_interval_seconds` in between (if configured and shorter)."""
@@ -1029,6 +1072,7 @@ class Monitor:
             remaining -= chunk
             if remaining > 0:
                 self._run_fast_stop_check()
+                self._last_fast_stop = time.monotonic()
 
     def _execute_paper_trades(self, prices: list):
         """Execute paper trades based on current signals and prices."""
