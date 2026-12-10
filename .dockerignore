@@ -1,8 +1,26 @@
+# Unlike .gitignore, a pattern here matches from the context root only:
+# use **/ to match at any depth.
 venv/
-__pycache__/
-*.pyc
+.venv/
+**/__pycache__/
+**/*.pyc
 *.egg-info/
 .git/
-.DS_Store
-paper_trading/
+**/.DS_Store
+.claude/
 models/*.pkl
+
+# Never bake secrets or account data into image layers. Config, ledgers and
+# models are bind-mounted at runtime (see docker-compose.yml); .env is read by
+# docker compose on the host, not inside the container.
+**/.env
+**/.env.*
+config/*.json
+!config/*.example.json
+paper_trading*/
+perf_reports/
+**/oauth.env
+**/*.pem
+**/*.patch
+**/*.bak
+**/*.bak-*

@@ -154,9 +154,9 @@ propagation clock and never converges. **Change one thing, then wait a night.**
   change, **leave it alone and wait**.
 
 ### Username / account
-- The OAuth registration page shows username **`ypzdkx114`** even when you log in
-  as the live user `sogoogos123` (**even in an incognito window**). It
-  nonetheless authenticates to the **LIVE account `U25706175`** (JPY, IB-JP) — no
+- The OAuth registration page shows username **`<oauth-username>`** even when you log in
+  as the live user `<live-username>` (**even in an incognito window**). It
+  nonetheless authenticates to the **LIVE account `<account-id>`** (JPY, IB-JP) — no
   separate paper registration is needed. Confirm the account via
   `portfolio_accounts()`.
 
@@ -194,7 +194,7 @@ propagation clock and never converges. **Change one thing, then wait a night.**
 ### Session establishment (adapter requirement)
 - Right after connecting, `authentication_status().established == False` and
   `/iserver/accounts` is empty. During this window, orders/whatif are rejected
-  with `accountId is not valid: U25706175`. → **retry
+  with `accountId is not valid: <account-id>`. → **retry
   `initialize_brokerage_session()` until established=True**, then prime with
   `receive_brokerage_accounts()`. Disabling Read-Only Access was NOT the fix for
   this (but is still required to place real orders).
