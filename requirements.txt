@@ -1,3 +1,7 @@
+# Direct dependencies: what a local virtualenv installs.
+# The Docker image installs requirements.lock instead (exact versions + file
+# hashes of everything, including transitive dependencies). After changing
+# this file, rebuild the lock - see scripts/make_lock.py.
 yfinance>=0.2.50
 lxml>=4.9.0
 pandas>=2.0.0

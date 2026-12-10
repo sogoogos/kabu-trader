@@ -70,6 +70,17 @@ Each market has its own paper trading state directory (`paper_trading/` for JP,
 (`models/default.pkl` for JP, `models/us.pkl` for US). Config, state, and
 models are mounted as volumes and persist across container restarts.
 
+The image installs its dependencies from `requirements.lock` (exact versions
+with file hashes; the base image is pinned by digest), so a rebuild cannot
+pick up a newer release by accident. `requirements.txt` lists the direct
+dependencies and is what a local virtualenv installs. To upgrade, follow the
+docstring of `scripts/make_lock.py`. To see whether a running container still
+matches the lock:
+
+```bash
+docker exec kabu-trader-jp-live pip freeze | python scripts/make_lock.py --check
+```
+
 ### Cloud Server Setup (Oracle Cloud / EC2 / etc.)
 
 ```bash
