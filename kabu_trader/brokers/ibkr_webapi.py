@@ -395,6 +395,31 @@ class IBKRWebAPIBroker:
             "avg_fill_price": avg_price,
         }
 
+    def get_order_status(self, order_id) -> dict:
+        """Current state of one order, for following a working order after
+        place_order's ~10 s poll gave up. Returns
+            {order_id, status, filled_shares, avg_fill_price}
+        with cumulative fills. Same endpoint and parsing as place_order's
+        poll. status is "" when the reply carries none; raises on transport
+        errors. # VERIFY: reply for an order from an earlier session (expired
+        DAY order) has not been observed.
+        """
+        client = self._ensure()
+        # Order endpoints reject a de-established brokerage session.
+        self._ensure_brokerage_session(client)
+        with self._lock:
+            st = client.order_status(str(order_id))
+        sd = (st.data if hasattr(st, "data") else st) or {}
+        if not isinstance(sd, dict):
+            sd = {}
+        filled, avg_price = _parse_fill(sd)
+        return {
+            "order_id": str(order_id),
+            "status": sd.get("order_status") or sd.get("status") or "",
+            "filled_shares": filled,
+            "avg_fill_price": avg_price,
+        }
+
     def cancel_order(self, order_id) -> bool:
         client = self._ensure()
         with self._lock:
