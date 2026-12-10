@@ -26,6 +26,8 @@ Recommended values by capital:
 | ¥2M | 0.30 | 3 | ¥600K target, room for 3 simultaneous positions. |
 | ¥5M+ | 0.10–0.15 | 5–7 | Lot floor stops mattering; sizing becomes the real cap. |
 
+To put a hard ceiling on concentration, set `max_position_pct` (fraction of `initial_capital`, same base as `position_size_pct`). A candidate whose single lot costs more than the cap is skipped (and not rotated into), and a budget above the cap is trimmed to whole lots under it. Example: ¥1M, `max_position_pct: 0.25` → names above ¥2,500/share are not bought. The default (`null`) keeps the old behaviour: no ceiling. The smaller the account, the more names the cap excludes — check the price distribution of the watchlist before enabling it.
+
 For your local config, apply:
 
 ```bash

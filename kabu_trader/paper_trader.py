@@ -125,6 +125,13 @@ class PaperTrader:
         # crediting gross overstated cash.
         self.dividend_tax_rate = config.get("dividend_tax_rate", 0.0)
         self.position_size_pct = config.get("position_size_pct", 0.1)
+        # Hard ceiling on one position's cost, as a fraction of
+        # initial_capital (the same base position_size_pct uses). Without it
+        # the lot floor buys one lot whatever it costs: at position_size_pct
+        # 0.1 a ¥4,500 name takes 45% of ¥1M. A candidate whose single lot
+        # costs more than the cap is skipped, and a budget above the cap is
+        # trimmed to it. None / 0 (default) disables the cap.
+        self.max_position_pct = config.get("max_position_pct")
         self.max_positions = config.get("max_positions", 5)
         self.stop_loss_pct = config.get("stop_loss_pct", 0.05)
         self.take_profit_pct = config.get("take_profit_pct", 0.15)
@@ -348,6 +355,17 @@ class PaperTrader:
                 continue
         return None
 
+    def _position_cap(self) -> Optional[float]:
+        """Most one position may cost (max_position_pct), or None if off."""
+        if not self.max_position_pct or self.max_position_pct <= 0:
+            return None
+        return self.initial_capital * self.max_position_pct
+
+    def _lot_over_cap(self, price: float) -> bool:
+        """True if a single lot at `price` costs more than the position cap."""
+        cap = self._position_cap()
+        return cap is not None and price * self.shares_per_lot > cap
+
     def _try_rotate(self, new_ticker, name, price, score, reasons, timestamp,
                     current_prices, atr=None):
         """Find the worst-performing held position and swap it out for a stronger one.
@@ -361,6 +379,10 @@ class PaperTrader:
           rotated-out position's entry score by this margin (default 2 points), so
           the realized loss buys a genuinely stronger edge.
         """
+        # Don't sell a position to make room for a candidate the position cap
+        # will refuse to buy.
+        if self._lot_over_cap(price):
+            return None
         now_dt = self._parse_timestamp(timestamp)
         worst = None
         worst_pnl_pct = None
@@ -575,6 +597,17 @@ class PaperTrader:
 
         lot = self.shares_per_lot
         shares = max(lot, int(position_value / price / lot) * lot)
+        cap = self._position_cap()
+        if cap is not None:
+            if price * lot > cap:
+                print(f"BUY {ticker} skipped: one lot ({lot} @ {price:,.2f} = "
+                      f"{price * lot:,.0f}) exceeds max_position_pct "
+                      f"{self.max_position_pct:.0%} of capital ({cap:,.0f})")
+                return None
+            # Whole lots that fit the cap; at least one (checked above). The
+            # epsilon keeps a lot costing exactly the cap from rounding to 0.
+            max_lots = max(1, int(cap / (price * lot) + 1e-9))
+            shares = min(shares, max_lots * lot)
         cost = price * shares
         commission = self._commission(cost)
 
