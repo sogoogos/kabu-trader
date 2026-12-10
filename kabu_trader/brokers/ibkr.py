@@ -238,7 +238,9 @@ class IBKRBroker:
 
     # --- state queries ---
 
-    def get_positions(self) -> list[dict]:
+    def get_positions(self, fresh: bool = False) -> list[dict]:
+        # `fresh` is accepted for parity with the Web API adapter; TWS pushes
+        # position updates, so there is no cache to bypass.
         self._ensure()
         with self._lock:
             positions = self._ib.positions()
@@ -250,6 +252,10 @@ class IBKRBroker:
             }
             for p in positions
         ]
+
+    def get_position_shares(self, ticker: str, fresh: bool = True) -> int:
+        """Shares of `ticker` held now (0 when not held)."""
+        return sum(p["shares"] for p in self.get_positions() if p["ticker"] == ticker)
 
     def get_orders(self) -> list[dict]:
         self._ensure()

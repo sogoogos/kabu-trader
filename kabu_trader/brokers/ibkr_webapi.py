@@ -119,8 +119,16 @@ class IBKRWebAPIBroker:
                 pass
             client.start_tickler(60)
             self._client = client
+            # /portfolio/accounts must be called before any other /portfolio
+            # endpoint (positions, summary) — IBKR documents this. It used to
+            # run only when account_id was not configured.
             if self.account_id is None:
                 self.account_id = self._resolve_account_id(client)
+            else:
+                try:
+                    client.portfolio_accounts()
+                except Exception as e:
+                    print(f"IBKR /portfolio/accounts prime failed: {e}")
 
     def disconnect(self) -> None:
         with self._lock:
@@ -286,7 +294,9 @@ class IBKRWebAPIBroker:
     @staticmethod
     def _ticker_from_position(pos: dict) -> str:
         """Map a Web API position/order row back to our ticker convention."""
-        raw = pos.get("ticker") or pos.get("contractDesc") or pos.get("symbol") or ""
+        raw = (pos.get("ticker") or pos.get("contractDesc") or pos.get("symbol")
+               or pos.get("description") or "")  # description: /portfolio2 rows  # VERIFY
+        raw = str(raw)
         symbol = raw.split()[0] if raw else ""
         currency = pos.get("currency") or pos.get("baseCurrency")
         if currency == "JPY":
@@ -430,22 +440,99 @@ class IBKRWebAPIBroker:
 
     # --- state queries ---
 
-    def get_positions(self) -> list[dict]:
-        client = self._ensure()
+    def _position_rows(self, client, fresh: bool) -> list:
+        """Raw position rows. fresh=False reads /portfolio/{acct}/positions/0,
+        which IBKR documents as cached; fresh=True invalidates that cache and
+        reads the uncached /portfolio2/{acct}/positions instead."""
         with self._lock:
-            res = client.positions(account_id=self.account_id)
+            if not fresh:
+                res = client.positions(account_id=self.account_id)
+            else:
+                invalidate = getattr(client, "invalidate_backend_portfolio_cache", None)
+                if invalidate is not None:
+                    try:
+                        invalidate(account_id=self.account_id)
+                    except Exception:
+                        pass  # best effort; /portfolio2 is uncached anyway
+                positions2 = getattr(client, "positions2", None)  # ibind >= 0.1.x
+                if positions2 is not None:
+                    res = positions2(account_id=self.account_id)
+                else:
+                    res = client.get(f"portfolio2/{self.account_id}/positions")
         data = res.data if hasattr(res, "data") else res
+        if isinstance(data, dict):  # VERIFY: expected a bare list
+            data = data.get("positions") or data.get("data") or []
+        return [p for p in (data or []) if isinstance(p, dict)]
+
+    @staticmethod
+    def _row_qty(p: dict) -> float:
+        for key in ("position", "quantity", "qty"):  # VERIFY: /portfolio2 key
+            val = p.get(key)
+            if val in (None, ""):
+                continue
+            try:
+                return float(val)
+            except (TypeError, ValueError):
+                continue
+        return 0.0
+
+    @staticmethod
+    def _row_conid(p: dict) -> Optional[int]:
+        cid = p.get("conid") or p.get("conidex")
+        if cid in (None, ""):
+            return None
+        try:
+            return int(str(cid).split("@")[0])
+        except ValueError:
+            return None
+
+    def _row_ticker(self, p: dict) -> str:
+        """Our ticker for a position row: by conid when we resolved that
+        conid ourselves (exact), else from the row's symbol text."""
+        cid = self._row_conid(p)
+        if cid is not None:
+            for ticker, known in self._conid_cache.items():
+                if known == cid:
+                    return ticker
+        return self._ticker_from_position(p)
+
+    def get_positions(self, fresh: bool = False) -> list[dict]:
+        client = self._ensure()
         out = []
-        for p in (data or []):
-            qty = p.get("position")
-            if qty in (None, 0):
+        for p in self._position_rows(client, fresh):
+            qty = self._row_qty(p)
+            if qty == 0:
                 continue
             out.append({
-                "ticker": self._ticker_from_position(p),
+                "ticker": self._row_ticker(p),
                 "shares": int(qty),
                 "avg_cost": float(p.get("avgCost") or p.get("avg_cost") or 0),
+                "conid": self._row_conid(p),
             })
         return out
+
+    def get_position_shares(self, ticker: str, fresh: bool = True) -> int:
+        """Shares of `ticker` held now (uncached read by default).
+
+        Matches rows on the ticker's conid, so it does not depend on how a
+        row spells the symbol; falls back to the symbol text when the conid
+        cannot be resolved. 0 when not held. Raises if the broker can't be read.
+        """
+        try:
+            conid = self._resolve_conid(ticker)
+        except Exception:
+            conid = None
+        client = self._ensure()
+        total = 0.0
+        for p in self._position_rows(client, fresh):
+            row_conid = self._row_conid(p)
+            if conid is not None and row_conid is not None:
+                match = row_conid == conid
+            else:
+                match = self._ticker_from_position(p) == ticker
+            if match:
+                total += self._row_qty(p)
+        return int(total)
 
     def get_orders(self) -> list[dict]:
         client = self._ensure()
