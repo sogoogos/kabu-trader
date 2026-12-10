@@ -977,12 +977,16 @@ class Monitor:
         new entries — a fast drop is exited near the fast interval instead of
         waiting for the next ~full-cycle (~6 min) sweep. Held prices come from
         the live broker's IBKR real-time snapshot when available (yfinance,
-        which is ~15-20 min delayed for TSE, is the fallback). No-op outside
-        trading hours or with no open positions.
+        which is ~15-20 min delayed for TSE, is the fallback). Fills of live
+        orders still working at the broker are booked first. No-op outside
+        trading hours.
         """
-        if not self.paper_trader or not self.paper_trader.positions:
+        if not self.paper_trader:
             return
         if not self._is_trading_hours():
+            return
+        self._poll_pending_orders()
+        if not self.paper_trader.positions:
             return
         price_dict = {}
         sources = []
@@ -997,6 +1001,30 @@ class Monitor:
         now_str = datetime.now(self.tz).strftime("%Y-%m-%d %H:%M:%S")
         for action in self.paper_trader.check_stop_loss_take_profit(price_dict, now_str):
             self._notify_exit_action(action)
+
+    def _poll_pending_orders(self):
+        """Book fills of live orders still working at the broker (see
+        PaperTrader.pending_orders) and announce them like any other trade."""
+        if not self.paper_trader or not getattr(self.paper_trader, "pending_orders", None):
+            return
+        now_str = datetime.now(self.tz).strftime("%Y-%m-%d %H:%M:%S")
+        for action in self.paper_trader.poll_pending_orders(now_str):
+            if action["action"] == "SELL":
+                self._notify_exit_action(action)
+                continue
+            sym = self.currency_symbol
+            name, ticker = action["name"], action["ticker"]
+            self.console.print(
+                f"[bold green]{self._mode_label.upper()} BUY filled: {name} ({ticker}) "
+                f"{action['shares']} shares @ {sym}{action['price']:,.2f}[/bold green]"
+            )
+            if self.config.get("line", {}).get("notify_paper_trades", True):
+                self._notify(
+                    f"[kabu-trader {self.market_name}] {self._mode_label} BUY {name} ({ticker})",
+                    (f"🛒 [{self.market_name}] {self._mode_label} BUY filled [{self._mode_tag}]\n"
+                     f"🟢 {name} ({ticker})\n"
+                     f"💰 {action['shares']} shares @ {sym}{action['price']:,.2f}"),
+                )
 
     def _held_price(self, ticker: str):
         """Current price for a held ticker, as (price, source).
@@ -1084,6 +1112,10 @@ class Monitor:
 
         # Build price dict
         price_dict = {p["ticker"]: p["price"] for p in prices if p.get("price")}
+
+        # Book fills of orders left working by earlier cycles before
+        # evaluating exits on the positions they change.
+        self._poll_pending_orders()
 
         # Check stop loss / take profit first
         sl_tp_actions = self.paper_trader.check_stop_loss_take_profit(price_dict, now_str)
@@ -1235,7 +1267,10 @@ class Monitor:
                 if self._is_trading_hours():
                     self.run_once()
                 else:
-                    # Outside market hours: still check for breaking news
+                    # Outside market hours: still check for breaking news.
+                    # Also book closing-auction fills / expiries of orders
+                    # left working at the close (status queries, no orders).
+                    self._poll_pending_orders()
                     self._check_breaking_news()
                     self._refresh_sentiment()
                     self._refresh_earnings()

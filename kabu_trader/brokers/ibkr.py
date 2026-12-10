@@ -206,6 +206,27 @@ class IBKRBroker:
             "avg_fill_price": float(trade.orderStatus.avgFillPrice or 0),
         }
 
+    def get_order_status(self, order_id) -> dict:
+        """Current state of one order placed this session. Returns
+        {order_id, status, filled_shares, avg_fill_price}; status is "" when
+        the order is unknown to this connection."""
+        self._ensure()
+        with self._lock:
+            # ib_insync updates Trade objects only while its event loop runs;
+            # let it process pending status/fill messages before reading.
+            self._ib.sleep(0)
+            trades = self._ib.trades()
+        for t in trades:
+            if str(t.order.orderId) == str(order_id):
+                return {
+                    "order_id": str(order_id),
+                    "status": t.orderStatus.status or "",
+                    "filled_shares": int(t.orderStatus.filled or 0),
+                    "avg_fill_price": float(t.orderStatus.avgFillPrice or 0),
+                }
+        return {"order_id": str(order_id), "status": "", "filled_shares": 0,
+                "avg_fill_price": 0.0}
+
     def cancel_order(self, order_id: int) -> bool:
         self._ensure()
         with self._lock:
