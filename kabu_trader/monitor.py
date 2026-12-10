@@ -27,6 +27,7 @@ from .llm_sentiment import LLMSentimentAnalyzer
 from .earnings_tracker import EarningsTracker
 from .corporate_actions import CorporateActionsTracker
 from .paper_trader import PaperTrader
+from .market_calendar import calendar_available, holiday_name, is_trading_day
 
 # Midday break with no continuous trading, per market (local time). A MKT
 # order sent inside it sits PreSubmitted until the afternoon open auction, so
@@ -236,6 +237,12 @@ class Monitor:
             self._broker_down_since = None
             self._broker_alerted_at = 0.0
 
+    def _is_trading_day(self, now: Optional[datetime] = None) -> bool:
+        """True if the exchange is open today: not a weekend, exchange
+        holiday or (JP) the Dec 31 - Jan 3 year-end break."""
+        now = now or datetime.now(self.tz)
+        return is_trading_day(self.market_name, now.date())
+
     def _is_trading_hours(self) -> bool:
         now = datetime.now(self.tz)
         start_h, start_m = map(int, self.monitor_config["trading_hours_start"].split(":"))
@@ -244,11 +251,29 @@ class Monitor:
         start = now.replace(hour=start_h, minute=start_m, second=0)
         end = now.replace(hour=end_h, minute=end_m, second=0)
 
-        # Also check weekday (Mon=0, Sun=6)
-        if now.weekday() >= 5:
+        # Weekends and exchange holidays: a MKT order sent on a holiday
+        # queues until the next session while the ledger books it now.
+        if not self._is_trading_day(now):
             return False
 
         return start <= now <= end
+
+    def _order_block_reason(self, side: str) -> Optional[str]:
+        """Why a live order must not be sent right now, or None.
+
+        Checked by PaperTrader immediately before every place_order, not only
+        at the start of a cycle: a cycle that starts just before the close (or
+        the lunch break) can spend minutes in refreshes before it trades.
+        Closed = holiday, weekend or outside trading hours. New BUYs are also
+        held in the lunch break; exits are not (see _is_lunch_break).
+        """
+        if not self._is_trading_hours():
+            now = datetime.now(self.tz)
+            why = holiday_name(self.market_name, now.date())
+            return f"market closed ({why or 'outside trading hours'})"
+        if side.upper() == "BUY" and self._is_lunch_break():
+            return "lunch break"
+        return None
 
     def _is_lunch_break(self) -> bool:
         """True inside the market's midday break (TSE 11:30-12:30 by default).
@@ -275,7 +300,7 @@ class Monitor:
         push without losing market open.
         """
         now = datetime.now(self.tz)
-        if now.weekday() >= 5:
+        if not self._is_trading_day(now):
             return False
         start_h, start_m = map(int, self.monitor_config["trading_hours_start"].split(":"))
         end_h, end_m = map(int, self.monitor_config["trading_hours_end"].split(":"))
@@ -468,8 +493,8 @@ class Monitor:
         if self._last_summary_date == today:
             return
 
-        # Only fire on weekdays after trading_hours_end.
-        if now.weekday() > 4:
+        # Only fire on trading days after trading_hours_end.
+        if not self._is_trading_day(now):
             return
         end_h, end_m = map(int, self.monitor_config["trading_hours_end"].split(":"))
         end_time = now.replace(hour=end_h, minute=end_m, second=0, microsecond=0)
@@ -786,7 +811,7 @@ class Monitor:
         if not self.paper_trader or not self.paper_trader.positions:
             return
         now = datetime.now(self.tz)
-        if now.weekday() >= 5:
+        if not self._is_trading_day(now):
             return
         start_h, start_m = map(int, self.monitor_config["trading_hours_start"].split(":"))
         open_t = now.replace(hour=start_h, minute=start_m, second=0, microsecond=0)
@@ -1217,6 +1242,17 @@ class Monitor:
             title=f"Kabu Trader Monitor [{self.market_name}]",
             border_style="bold blue",
         ))
+
+        if self.market_name in ("JP", "US") and not calendar_available():
+            # Fall back to weekdays (+ the TSE Dec 31 - Jan 3 break) rather
+            # than stopping exits, but make the gap visible.
+            self._notify(
+                f"[kabu-trader {self.market_name}] Exchange holiday calendar unavailable",
+                "⚠️ The `holidays` package is not installed: exchange holidays "
+                "other than the TSE year-end break are treated as trading days. "
+                "Rebuild the image from requirements.txt.",
+                force_email=True,
+            )
 
         try:
             while True:

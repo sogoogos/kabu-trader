@@ -15,3 +15,8 @@ ib_insync>=0.9.86
 ibind>=0.1.23
 pycryptodome>=3.20.0
 tzdata>=2024.1
+# Exchange holiday calendar (Japanese national holidays, NYSE). Pinned to the
+# newest release that still supports Python 3.9 (local venv); the image runs
+# 3.11. Holiday rules are computed, so an older release stays correct until a
+# holiday law changes.
+holidays==0.83
