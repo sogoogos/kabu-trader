@@ -13,9 +13,12 @@ venv/
 # Trained models (large binary files)
 models/*.pkl
 
-# Paper trading state (contains your simulated portfolio)
-paper_trading/
-paper_trading_us/
+# Trading state: paper ledgers and the LIVE ledger (paper_trading_live/ holds
+# real positions, cash and the trade log)
+paper_trading*/
+
+# Generated reports (performance, positions)
+perf_reports/
 
 # IDE
 .vscode/
@@ -27,7 +30,20 @@ paper_trading_us/
 .DS_Store
 Thumbs.db
 
-# Secrets - NEVER commit these
-config/default.json
-config/us.json
+# Secrets and account data - NEVER commit these.
+# Every config is private except the *.example.json templates: a real config
+# holds the watchlist, sizing and (optionally) API keys of a live account.
+config/*.json
+!config/*.example.json
 .env
+.env.*
+!.env.example
+# IBKR OAuth credentials and keys (kept outside the repo; ignored in case a
+# copy lands here)
+oauth.env
+*.pem
+
+# Server leftovers: hot-fix patches and backups made around deploys
+*.patch
+*.bak
+*.bak-*
