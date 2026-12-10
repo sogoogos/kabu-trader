@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import csv
 import json
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -95,6 +96,11 @@ _BROKER_WORKING_STATUSES = {"submitted", "presubmitted", "pendingsubmit", "apipe
 # PreSubmitted, PendingCancel, an unrecognised value) may still fill, so a
 # tracked order stays tracked until it reaches one of these.
 _BROKER_TERMINAL_STATUSES = {"filled", "cancelled", "apicancelled", "inactive", "rejected"}
+# After cancelling the rest of a working BUY so a position can be sold, poll
+# this many times (this far apart, seconds) for the cancel to land before
+# leaving the SELL to a later cycle.
+_CANCEL_CONFIRM_POLLS = 6
+_CANCEL_CONFIRM_INTERVAL = 0.5
 
 
 def _broker_status_ok(status: str) -> bool:
@@ -432,6 +438,13 @@ class PaperTrader:
             if score < held_score + self.rotation_min_score_margin:
                 return None
         self._sell(old_ticker, old_price, "rotated_out", timestamp)
+        if old_ticker in self.positions or old_ticker in self.pending_orders:
+            # The SELL has not fully executed (still working, partly filled or
+            # failed). Buying now would hold max_positions + 1; the slot frees
+            # when the SELL fills and a later STRONG_BUY can use it then.
+            print(f"Rotation {old_ticker} -> {new_ticker}: BUY not sent, "
+                  f"the {old_ticker} SELL has not filled")
+            return None
         return self._buy(new_ticker, name, price, score, reasons, timestamp, atr)
 
     def _effective_stop_pct(self, pos: "Position") -> float:
@@ -753,11 +766,19 @@ class PaperTrader:
         pos = self.positions.get(ticker)
         if not pos:
             return None
-        if ticker in self.pending_orders:
-            order = self.pending_orders[ticker]
-            print(f"SELL {ticker} ({reason}) not sent: {order.get('side')} order "
-                  f"{order.get('order_id')} still working at the broker")
-            return None
+        order = self.pending_orders.get(ticker)
+        if order is not None:
+            if order.get("side") != "BUY" or self.live_broker is None:
+                print(f"SELL {ticker} ({reason}) not sent: {order.get('side')} order "
+                      f"{order.get('order_id')} still working at the broker")
+                return None
+            # The rest of a partly filled BUY is still working: an exit wins
+            # over finishing the entry, so cancel it and sell once it has ended.
+            if not self._cancel_working_buy(ticker, order, reason, timestamp):
+                return None
+            pos = self.positions.get(ticker)
+            if not pos:
+                return None
 
         # Live order routing — same pattern as _buy.
         if self.live_broker is not None:
@@ -871,16 +892,31 @@ class PaperTrader:
         order.update(meta)
         trade = self._book_fill(ticker, order, filled, avg * filled, timestamp)
         if filled < ordered:
-            still_working = (order["order_id"]
-                             and status.lower() not in _BROKER_TERMINAL_STATUSES)
+            status_l = status.lower()
+            # Track it if the broker gave any sign the order exists: an order
+            # id, or an accepted status even without one. Untracked, the same
+            # order would be sent again next cycle.
+            still_working = (status_l not in _BROKER_TERMINAL_STATUSES
+                             and (order["order_id"] or status_l in _BROKER_WORKING_STATUSES))
             if still_working:
                 self.pending_orders[ticker] = order
                 print(f"Live {side} {ticker}: {filled}/{ordered} filled (status={status}); "
-                      f"order {order['order_id']} still working — the rest is booked "
-                      f"when it fills, no new {ticker} order until then")
+                      f"order {order['order_id'] or '(no id)'} still working — the rest "
+                      f"is booked when it fills, no new {ticker} order until then")
+                if not order["order_id"]:
+                    self._alert_live(
+                        f"Live {side} order accepted without an order id: {ticker}",
+                        f"Live {side} for {ticker} was accepted (status={status}, "
+                        f"{filled}/{ordered} filled) but the reply carried no order "
+                        f"id. It is tracked as working so it is not sent again, and "
+                        f"its id is looked up in the broker's order list each cycle. "
+                        f"Check the order at the broker.")
             elif filled > 0:
                 print(f"Live {side} {ticker}: PARTIAL fill {filled}/{ordered} and the "
                       f"order ended (status={status}); booked the filled part only")
+        # Save now: callers save only when a fill was booked, so a working
+        # order left in memory was lost on a restart and the SELL re-sent.
+        self._save()
         return trade
 
     def _book_fill(self, ticker: str, order: dict, cum_filled: int,
@@ -922,71 +958,155 @@ class PaperTrader:
         _sell). An order that ends (filled, cancelled, expired, rejected) is
         dropped from pending_orders; one that ends short of a full fill, or
         whose status cannot be read after its trading day, raises an alert.
-        Orders are never cancelled here.
+        Orders are only cancelled by _cancel_working_buy (an exit on a
+        position whose BUY is still working), never here.
         """
         if not self.pending_orders or self.live_broker is None:
             return []
         trades: List[dict] = []
         changed = False
         for ticker, order in list(self.pending_orders.items()):
-            label = f"Live {order['side']} order {order['order_id']} for {ticker}"
+            trade, order_changed = self._poll_order(ticker, order, timestamp)
+            if trade:
+                trades.append(trade)
+            changed |= order_changed
+        if changed:
+            self._save()
+        return trades
+
+    def _poll_order(self, ticker: str, order: dict, timestamp: str):
+        """Poll one tracked order: book new fills, drop it once it has ended.
+        Returns (trade booked or None, whether the ledger changed)."""
+        changed = False
+        if not order.get("order_id"):
+            changed |= self._adopt_order_id(ticker, order)
+        label = f"Live {order['side']} order {order.get('order_id') or '(no id)'} for {ticker}"
+        st, err = {}, None
+        if order.get("order_id"):
             try:
                 st = self.live_broker.get_order_status(order["order_id"]) or {}
-                err = None
             except Exception as e:
-                st, err = {}, e
-            status = st.get("status") or ""
-            if not status:
-                if order["submitted_at"][:10] < timestamp[:10]:
-                    # TIF is DAY: an order from an earlier session is no
-                    # longer working, but its outcome is unknown. Stop
-                    # tracking it so the position is managed again, leave the
-                    # ledger as booked and ask for a reconcile.
-                    del self.pending_orders[ticker]
-                    changed = True
-                    self._alert_live(
-                        f"Live {order['side']} order status unknown: {ticker}",
-                        f"{label} (sent {order['submitted_at']}) could not be "
-                        f"confirmed ({err or 'no status returned'}); "
-                        f"{order['filled']}/{order['shares']} shares booked. "
-                        f"Ledger left as is — run reconcile.")
-                else:
-                    print(f"{label}: status unavailable ({err or 'empty reply'}); will retry")
-                    changed |= self._alert_if_stale(ticker, order, label, timestamp)
-                continue
-
-            cum = max(0, min(int(float(st.get("filled_shares") or 0)), order["shares"]))
-            if status.lower() == "filled" and cum == 0:
-                cum = order["shares"]  # Filled means fully filled (see place_order)
-            if cum > order["filled"]:
-                avg = float(st.get("avg_fill_price") or 0)
-                if avg > 0:
-                    cum_value = avg * cum
-                else:
-                    print(f"{label}: fill price missing (status={status}); "
-                          f"recording signal price ¥{order['signal_price']:,.2f}")
-                    cum_value = (order["filled_value"]
-                                 + order["signal_price"] * (cum - order["filled"]))
-                trade = self._book_fill(ticker, order, cum, cum_value, timestamp)
-                if trade:
-                    trades.append(trade)
-                changed = True
-
-            if status.lower() in _BROKER_TERMINAL_STATUSES:
+                err = e
+        else:
+            err = "no order id"
+        status = st.get("status") or ""
+        if not status:
+            if order["submitted_at"][:10] < timestamp[:10]:
+                # TIF is DAY: an order from an earlier session is no longer
+                # working, but its outcome is unknown. Stop tracking it so the
+                # position is managed again, leave the ledger as booked and
+                # ask for a reconcile.
                 del self.pending_orders[ticker]
-                changed = True
-                if order["filled"] < order["shares"]:
+                self._alert_live(
+                    f"Live {order['side']} order status unknown: {ticker}",
+                    f"{label} (sent {order['submitted_at']}) could not be "
+                    f"confirmed ({err or 'no status returned'}); "
+                    f"{order['filled']}/{order['shares']} shares booked. "
+                    f"Ledger left as is — run reconcile.")
+                return None, True
+            print(f"{label}: status unavailable ({err or 'empty reply'}); will retry")
+            return None, changed | self._alert_if_stale(ticker, order, label, timestamp)
+
+        trade = None
+        cum = max(0, min(int(float(st.get("filled_shares") or 0)), order["shares"]))
+        if status.lower() == "filled" and cum == 0:
+            cum = order["shares"]  # Filled means fully filled (see place_order)
+        if cum > order["filled"]:
+            avg = float(st.get("avg_fill_price") or 0)
+            if avg > 0:
+                cum_value = avg * cum
+            else:
+                print(f"{label}: fill price missing (status={status}); "
+                      f"recording signal price ¥{order['signal_price']:,.2f}")
+                cum_value = (order["filled_value"]
+                             + order["signal_price"] * (cum - order["filled"]))
+            trade = self._book_fill(ticker, order, cum, cum_value, timestamp)
+            changed = True
+
+        if status.lower() in _BROKER_TERMINAL_STATUSES:
+            del self.pending_orders[ticker]
+            changed = True
+            if order["filled"] < order["shares"]:
+                if order.get("cancel_requested_at"):
+                    print(f"{label} ended {status} after our cancel with "
+                          f"{order['filled']}/{order['shares']} filled")
+                else:
                     self._alert_live(
                         f"Live {order['side']} order ended unfilled: {ticker}",
                         f"{label} ended {status} with {order['filled']}/"
                         f"{order['shares']} shares filled; the rest did not "
                         f"execute. The ledger holds what the broker filled.")
-            else:
-                changed |= self._alert_if_stale(ticker, order, label, timestamp)
+        else:
+            changed |= self._alert_if_stale(ticker, order, label, timestamp)
+        return trade, changed
 
-        if changed:
+    def _adopt_order_id(self, ticker: str, order: dict) -> bool:
+        """Find the id of a tracked order that was accepted without one, in
+        the broker's order list (same ticker and side; a single working
+        match, else a single match of any status). True if adopted."""
+        try:
+            rows = self.live_broker.get_orders() or []
+        except Exception as e:
+            print(f"Live {order['side']} {ticker}: order list unavailable ({e})")
+            return False
+        cands = [o for o in rows
+                 if o.get("ticker") == ticker and o.get("order_id")
+                 and (o.get("side") or "").upper() == order["side"]]
+        working = [o for o in cands
+                   if (o.get("status") or "").lower() in _BROKER_WORKING_STATUSES]
+        pick = working or cands
+        if len(pick) != 1:
+            return False
+        order["order_id"] = str(pick[0]["order_id"])
+        print(f"Live {order['side']} {ticker}: found order id {order['order_id']} "
+              f"in the broker's order list")
+        return True
+
+    def _cancel_working_buy(self, ticker: str, order: dict, reason: str,
+                            timestamp: str) -> bool:
+        """Cancel the unfilled rest of a working BUY so the position can be
+        sold. Returns True once the BUY has ended (its fills booked), False
+        while it is still working — the SELL then waits for a later cycle.
+
+        A stop / exit on a partly filled position used to be blocked until
+        the BUY ended on its own (an alert came only after
+        pending_order_alert_minutes).
+        """
+        label = f"Live BUY order {order.get('order_id') or '(no id)'} for {ticker}"
+        if not order.get("cancel_requested_at"):
+            if not order.get("order_id"):
+                self._adopt_order_id(ticker, order)
+            try:
+                if not order.get("order_id"):
+                    raise RuntimeError("no order id to cancel")
+                self.live_broker.cancel_order(order["order_id"])
+            except Exception as e:
+                print(f"{reason} for {ticker}: could not cancel {label}: {e}")
+                if not order.get("cancel_alerted"):
+                    order["cancel_alerted"] = True
+                    self._save()
+                    self._alert_live(
+                        f"Live exit blocked by a working BUY: {ticker}",
+                        f"{reason} SELL for {ticker} is held: {label} "
+                        f"({order['filled']}/{order['shares']} filled) is still "
+                        f"working and could not be cancelled ({e}). Cancel it at "
+                        f"the broker; the SELL goes out once the BUY has ended.")
+                return False
+            order["cancel_requested_at"] = timestamp
+            print(f"{reason} for {ticker}: cancelling the unfilled rest of {label} "
+                  f"({order['filled']}/{order['shares']} filled) before selling")
             self._save()
-        return trades
+        for attempt in range(_CANCEL_CONFIRM_POLLS):
+            if attempt:
+                time.sleep(_CANCEL_CONFIRM_INTERVAL)
+            _, changed = self._poll_order(ticker, order, timestamp)
+            if changed:
+                self._save()
+            if ticker not in self.pending_orders:
+                return True
+        print(f"{reason} for {ticker}: cancel of {label} not confirmed yet; "
+              f"SELL on a later cycle")
+        return False
 
     def _alert_if_stale(self, ticker: str, order: dict, label: str,
                         timestamp: str) -> bool:

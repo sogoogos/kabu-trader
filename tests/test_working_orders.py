@@ -8,6 +8,7 @@ signal price. No network; the broker is a fake.
 
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -34,6 +35,17 @@ class FakeBroker:
         self.status = {}
         self.orders = []
         self.available = 1e9
+        self.status_calls = []
+        self.cancelled = []
+        self.on_cancel = None   # optional: status reply once a cancel lands
+
+    def cancel_order(self, order_id):
+        self.cancelled.append(order_id)
+        if isinstance(self.on_cancel, Exception):
+            raise self.on_cancel
+        if self.on_cancel is not None:
+            self.status[order_id] = self.on_cancel
+        return True
 
     def get_positions(self):
         return [{"ticker": t, "shares": s, "avg_cost": 0.0} for t, s in self.held.items()]
@@ -43,6 +55,7 @@ class FakeBroker:
         return dict(self.next_result)
 
     def get_order_status(self, order_id):
+        self.status_calls.append(order_id)
         v = self.status.get(order_id)
         if isinstance(v, Exception):
             raise v
@@ -335,6 +348,172 @@ class BuyWorkingOrderTests(unittest.TestCase):
             self.assertAlmostEqual(t._live_buy_budget(), 500000.0 - reserve)
             b.available = 1e9
             self.assertAlmostEqual(t._live_buy_budget(), t.cash - reserve)
+
+
+class ReviewFixTests(unittest.TestCase):
+    """Problems found in review of the first version of this change."""
+
+    def test_a_working_sell_is_saved_before_any_later_cycle(self):
+        # The fast-stop loop saves only when a fill is booked: a working SELL
+        # lived in memory only, and a restart re-sent it (double sell).
+        with tempfile.TemporaryDirectory() as tmp:
+            b = FakeBroker({"7203.T": 100})
+            b.next_result = _sell_reply("Submitted")
+            t, _ = _trader(tmp, b)
+            _hold(t)
+            t._save()
+            t.check_stop_loss_take_profit({"7203.T": 900.0}, TS)
+            state = json.loads((Path(tmp) / "state.json").read_text())
+            self.assertEqual(state["pending_orders"]["7203.T"]["order_id"], "7")
+            restarted = PaperTrader(CFG, state_dir=Path(tmp), live_broker=b)
+            restarted.check_stop_loss_take_profit({"7203.T": 890.0}, "2026-12-10 10:01:00")
+            self.assertEqual(len(b.placed), 1)
+
+    def _partly_filled_buy(self, tmp, b):
+        b.next_result = _sell_reply("Submitted", 100, 1000.0, oid="31")
+        t, notify = _trader(tmp, b, position_size_pct=0.3)
+        t.process_signal("6762.T", "TDK", "BUY", 4, 1000.0, [], TS)
+        self.assertEqual(b.placed[0]["shares"], 300)
+        self.assertEqual(t.positions["6762.T"].shares, 100)
+        b.held["6762.T"] = 100
+        b.next_result = _sell_reply("Filled", 100, 895.0, oid="32")
+        return t, notify
+
+    def test_b_exit_cancels_rest_of_partly_filled_buy_then_sells(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(time, "sleep"):
+            b = FakeBroker()
+            t, notify = self._partly_filled_buy(tmp, b)
+            b.on_cancel = _sell_reply("Cancelled", 100, 1000.0, oid="31")
+            (trade,) = t.check_stop_loss_take_profit({"6762.T": 900.0}, "2026-12-10 10:05:00")
+            self.assertEqual(b.cancelled, ["31"])
+            self.assertEqual(b.placed[-1]["side"], "SELL")
+            self.assertEqual(b.placed[-1]["shares"], 100)
+            self.assertEqual(trade["reason"], "stop_loss")
+            self.assertNotIn("6762.T", t.positions)
+            self.assertEqual(t.pending_orders, {})
+            notify.assert_not_called()  # our own cancel is not "ended unfilled"
+
+    def test_b_unconfirmed_cancel_sells_on_a_later_cycle_without_recancelling(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(time, "sleep") as sleep:
+            b = FakeBroker()
+            t, _ = self._partly_filled_buy(tmp, b)
+            b.status["31"] = _sell_reply("Submitted", 100, 1000.0, oid="31")
+            t.check_stop_loss_take_profit({"6762.T": 900.0}, "2026-12-10 10:05:00")
+            self.assertEqual(b.cancelled, ["31"])
+            self.assertEqual(len(b.placed), 1)          # no SELL yet
+            self.assertEqual(sleep.call_count, 5)       # bounded wait
+            # The cancel request survives a restart.
+            t = PaperTrader(CFG, state_dir=Path(tmp), live_broker=b)
+            self.assertTrue(t.pending_orders["6762.T"]["cancel_requested_at"])
+            # The cancel lands; meanwhile 100 more shares had filled.
+            b.status["31"] = _sell_reply("Cancelled", 200, 1000.0, oid="31")
+            b.held["6762.T"] = 200
+            b.next_result = _sell_reply("Filled", 200, 895.0, oid="32")
+            t.check_stop_loss_take_profit({"6762.T": 900.0}, "2026-12-10 10:06:00")
+            self.assertEqual(b.cancelled, ["31"])       # not cancelled twice
+            self.assertEqual(b.placed[-1]["shares"], 200)
+            self.assertNotIn("6762.T", t.positions)
+
+    def test_b_cancel_failure_holds_the_sell_and_alerts_once(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(time, "sleep"):
+            b = FakeBroker()
+            t, notify = self._partly_filled_buy(tmp, b)
+            b.on_cancel = RuntimeError("cancel rejected")
+            for minute in (5, 6, 7):
+                t.check_stop_loss_take_profit({"6762.T": 900.0}, f"2026-12-10 10:0{minute}:00")
+            self.assertEqual(len(b.placed), 1)
+            self.assertEqual(notify.call_count, 1)
+            self.assertIn("blocked by a working BUY", notify.call_args.args[0])
+
+    def test_b_working_sell_still_blocks_a_second_sell(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            b = FakeBroker({"7203.T": 100})
+            b.next_result = _sell_reply("Submitted")
+            t, _ = _trader(tmp, b)
+            _hold(t)
+            t.check_stop_loss_take_profit({"7203.T": 900.0}, TS)
+            t.check_stop_loss_take_profit({"7203.T": 880.0}, "2026-12-10 10:01:00")
+            self.assertEqual(b.cancelled, [])
+            self.assertEqual(len(b.placed), 1)
+
+    def _full_book(self, tmp, b):
+        t, _ = _trader(tmp, b, max_positions=2, rotation_enabled=True,
+                       rotation_min_hold_hours=24, rotation_max_pnl_pct=-0.02,
+                       rotation_min_score_margin=2)
+        _hold(t, "7203.T", 1000.0)
+        _hold(t, "9984.T", 1000.0)
+        return t
+
+    def test_c_rotation_waits_for_the_sell_to_fill(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            b = FakeBroker({"7203.T": 100, "9984.T": 100})
+            b.next_result = _sell_reply("Submitted", oid="41")
+            t = self._full_book(tmp, b)
+            prices = {"7203.T": 900.0, "9984.T": 1010.0}
+            self.assertIsNone(t.process_signal("6762.T", "TDK", "STRONG_BUY", 9, 1000.0,
+                                               [], TS, current_prices=prices))
+            self.assertEqual([o["side"] for o in b.placed], ["SELL"])
+            self.assertEqual(t._slots_used(), 2)
+            # Once the SELL fills, the freed slot takes the next STRONG_BUY.
+            b.status["41"] = _sell_reply("Filled", 100, 898.0, oid="41")
+            t.poll_pending_orders("2026-12-10 10:01:00")
+            b.next_result = _sell_reply("Filled", 200, 1000.0, oid="42")
+            t.process_signal("6762.T", "TDK", "STRONG_BUY", 9, 1000.0, [],
+                             "2026-12-10 10:05:00", current_prices=prices)
+            self.assertEqual([o["side"] for o in b.placed], ["SELL", "BUY"])
+            self.assertEqual(len(t.positions), 2)
+
+    def test_c_rotation_buys_after_an_immediate_fill(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            b = FakeBroker({"7203.T": 100, "9984.T": 100})
+            b.next_result = _sell_reply("Filled", 100, 898.0, oid="41")
+            t = self._full_book(tmp, b)
+            b_results = iter([_sell_reply("Filled", 100, 898.0, oid="41"),
+                              _sell_reply("Filled", 200, 1000.0, oid="42")])
+            b.place_order = lambda **kw: (b.placed.append(kw), next(b_results))[1]
+            trade = t.process_signal("6762.T", "TDK", "STRONG_BUY", 9, 1000.0, [], TS,
+                                     current_prices={"7203.T": 900.0, "9984.T": 1010.0})
+            self.assertEqual(trade["action"], "BUY")
+            self.assertEqual(sorted(t.positions), ["6762.T", "9984.T"])
+
+    def test_d_accepted_without_order_id_is_tracked_not_resent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            b = FakeBroker({"7203.T": 100})
+            b.next_result = {"status": "Submitted", "filled_shares": 0, "avg_fill_price": 0}
+            t, notify = _trader(tmp, b)
+            _hold(t)
+            t.check_stop_loss_take_profit({"7203.T": 900.0}, TS)
+            t.check_stop_loss_take_profit({"7203.T": 890.0}, "2026-12-10 10:01:00")
+            self.assertEqual(len(b.placed), 1)
+            self.assertEqual(notify.call_count, 1)
+            self.assertIn("without an order id", notify.call_args.args[0])
+            # No id to poll and none in the order list yet: never polled as "".
+            t.poll_pending_orders("2026-12-10 10:02:00")
+            self.assertEqual(b.status_calls, [])
+            self.assertIn("7203.T", t.pending_orders)
+            # The order shows up in the broker's list: adopted, then booked.
+            b.orders = [{"order_id": "55", "ticker": "7203.T", "side": "BUY", "status": "Filled"},
+                        {"order_id": "77", "ticker": "7203.T", "side": "SELL",
+                         "status": "Submitted"}]
+            b.status["77"] = _sell_reply("Filled", 100, 897.0, oid="77")
+            (trade,) = t.poll_pending_orders("2026-12-10 10:03:00")
+            self.assertEqual(b.status_calls, ["77"])
+            self.assertEqual((trade["shares"], trade["price"]), (100, 897.0))
+            self.assertNotIn("7203.T", t.positions)
+
+    def test_d_no_id_and_no_status_is_still_a_failure(self):
+        # No sign the order exists at all: not tracked (failure alert, as before).
+        with tempfile.TemporaryDirectory() as tmp:
+            b = FakeBroker({"7203.T": 100})
+            b.next_result = {"status": "", "filled_shares": 0}
+            t, notify = _trader(tmp, b)
+            _hold(t)
+            t.check_stop_loss_take_profit({"7203.T": 900.0}, TS)
+            self.assertEqual(t.pending_orders, {})
+            self.assertIn("FAILED", notify.call_args.args[0])
 
 
 class StateFileTests(unittest.TestCase):
