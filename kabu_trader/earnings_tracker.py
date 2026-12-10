@@ -47,20 +47,29 @@ class EarningsTracker:
         self._cache_time[ticker] = now
         return data
 
-    def refresh_all(self, tickers: list, throttle: float = 2.0) -> Dict[str, dict]:
+    def refresh_all(self, tickers: list, throttle: float = 2.0,
+                    on_progress=None) -> Dict[str, dict]:
         """Fetch earnings data for all tickers. Returns only tickers with a recent event.
 
-        Skips cached-stale tickers entirely (no yfinance call) — the vast majority of
-        tickers aren't near their next earnings, and re-checking them costs rate-limit
-        budget without adding any signal.
+        Skips cached tickers entirely (no yfinance call, no throttle sleep) — the
+        vast majority of tickers aren't near their next earnings, and re-checking
+        them costs rate-limit budget without adding any signal. A cached "no
+        earnings data" (None) counts as cached too; it used to be served from the
+        cache and still pay the 2 s throttle.
+
+        on_progress: optional no-arg callable invoked before each ticker, so the
+        caller can keep time-critical work (exit checks) running during a cold
+        refresh, which takes minutes.
         """
         out: Dict[str, dict] = {}
         now = time.time()
         for t in tickers:
+            if on_progress is not None:
+                on_progress()
             cached = self._cache.get(t)
             age = now - self._cache_time.get(t, 0)
-            if cached is not None and age < self._ttl_for(cached):
-                if cached.get("days_ago", 999) <= self.decay_days:
+            if t in self._cache and age < self._ttl_for(cached):
+                if cached is not None and cached.get("days_ago", 999) <= self.decay_days:
                     out[t] = cached
                 continue
             if rate_limit.is_cooling_down():

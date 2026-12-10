@@ -289,12 +289,17 @@ class LLMSentimentAnalyzer:
         names: Dict[str, str] = None,
         prices: Dict[str, float] = None,
         batch_size: int = 12,
+        on_progress=None,
     ) -> Dict[str, dict]:
         """Analyze sentiment for many stocks, batching ~12 per OpenAI call.
 
         Tickers hitting the 6h cache short-circuit without a new API call.
         Remaining tickers are grouped into batches of `batch_size` to minimize
         the request count (roughly N/12 calls instead of N).
+
+        on_progress: optional no-arg callable invoked between news fetches and
+        batches, so the caller can keep exit checks running during a cold
+        refresh (minutes for the full watchlist).
         """
         if not self.enabled:
             return {}
@@ -327,6 +332,8 @@ class LLMSentimentAnalyzer:
             chunk = pending[i : i + batch_size]
             ticker_news: Dict[str, tuple] = {}
             for ticker in chunk:
+                if on_progress is not None:
+                    on_progress()
                 company = names.get(ticker, "")
                 news = fetch_stock_news(ticker, max_items=5, company_name=company)
                 ticker_news[ticker] = (company, news or [])
