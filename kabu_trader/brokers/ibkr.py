@@ -212,6 +212,9 @@ class IBKRBroker:
         the order is unknown to this connection."""
         self._ensure()
         with self._lock:
+            # ib_insync updates Trade objects only while its event loop runs;
+            # let it process pending status/fill messages before reading.
+            self._ib.sleep(0)
             trades = self._ib.trades()
         for t in trades:
             if str(t.order.orderId) == str(order_id):
