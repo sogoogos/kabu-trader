@@ -122,11 +122,18 @@ class PaperTrader:
 
     def __init__(self, config: dict, state_dir: Optional[Path] = None,
                  live_broker: Optional["object"] = None,
-                 notify: Optional["object"] = None):
+                 notify: Optional["object"] = None,
+                 order_gate: Optional["object"] = None):
         # notify(subject, message, force_email=...) — set by the monitor to
         # alert (LINE + email) when a live broker order fails/rejects, so a
         # blocked stop/exit can't go unnoticed.
         self._notify_cb = notify
+        # order_gate(side) -> reason or None — set by the monitor and asked
+        # immediately before every live order. A reason means the session is
+        # not open for that order (holiday, after the close, lunch-break BUY):
+        # nothing is sent and the ledger is untouched. The cycle-start check
+        # alone let a cycle that started before the close trade after it.
+        self._order_gate = order_gate
         self.initial_capital = config.get("initial_capital", 1000000)
         self.commission_rate = config.get("commission_rate", 0.001)
         # Per-order commission floor (account currency). IBKR Japan charges
@@ -261,6 +268,22 @@ class PaperTrader:
             self._notify_cb(subject, message, force_email=True)
         except Exception as e:
             print(f"Order-failure alert could not be sent: {e}")
+
+    def _order_blocked(self, side: str, ticker: str) -> bool:
+        """True (and log why) if the order gate says not to send now."""
+        if self._order_gate is None:
+            return False
+        try:
+            reason = self._order_gate(side)
+        except Exception as e:
+            # A broken check must not silently disable every stop: fall back
+            # to the cycle-start check (the behaviour before this gate).
+            print(f"Live {side} {ticker}: session check failed ({e}); sending anyway")
+            return False
+        if reason:
+            print(f"Live {side} {ticker} not sent: {reason}")
+            return True
+        return False
 
     def _alert_live(self, subject: str, message: str) -> None:
         """LINE + email alert about a live order that needs a human look."""
@@ -722,6 +745,8 @@ class PaperTrader:
         # broker rejects, we abort the local update so paper state stays
         # consistent with the broker.
         if self.live_broker is not None:
+            if self._order_blocked("BUY", ticker):
+                return None
             try:
                 order_result = self.live_broker.place_order(
                     ticker=ticker, side="BUY", shares=shares, order_type="MKT",
@@ -836,6 +861,8 @@ class PaperTrader:
             if ticker not in broker_positions:
                 print(f"Skipping live SELL for {ticker} (not held at broker) — local-only close")
             else:
+                if self._order_blocked("SELL", ticker):
+                    return None
                 try:
                     order_result = self.live_broker.place_order(
                         ticker=ticker, side="SELL", shares=pos.shares, order_type="MKT",
