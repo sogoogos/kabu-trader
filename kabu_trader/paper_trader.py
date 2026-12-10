@@ -225,6 +225,8 @@ class PaperTrader:
         # ticker -> date of the last "SELL blocked: not held at broker" alert
         # (one per ticker per day; in-memory, so a restart may repeat it once).
         self._not_held_alerted: Dict[str, str] = {}
+        # Same, for "ledger and broker share counts differ" on a SELL.
+        self._qty_mismatch_alerted: Dict[str, str] = {}
 
         if state_dir:
             state_path = Path(state_dir)
@@ -859,18 +861,26 @@ class PaperTrader:
             # a stop-loss became a bookkeeping-only close and the shares
             # stayed at the broker, untracked and unprotected.
             try:
-                held = self._broker_shares(ticker)
+                held = self._broker_shares(ticker, want=pos.shares)
             except Exception as e:
                 print(f"Could not query broker positions before SELL {ticker}: {e}")
                 return None
             if held <= 0:
                 self._alert_not_held(ticker, pos.shares, reason, timestamp)
                 return None
+            # Never sell more than the broker holds: the excess would be
+            # rejected (and re-alerted every cycle) or, with the precautionary
+            # prompt auto-confirmed, open a short. Ledger and broker disagree
+            # after partial fills, manual trades and unapplied corporate
+            # actions (e.g. a share consolidation).
+            qty = min(pos.shares, held)
+            if held != pos.shares:
+                self._alert_qty_mismatch(ticker, pos.shares, held, qty, reason, timestamp)
             if self._order_blocked("SELL", ticker):
                 return None
             try:
                 order_result = self.live_broker.place_order(
-                    ticker=ticker, side="SELL", shares=pos.shares, order_type="MKT",
+                    ticker=ticker, side="SELL", shares=qty, order_type="MKT",
                 )
             except Exception as e:
                 print(f"Live SELL rejected for {ticker}: {e}")
@@ -880,35 +890,58 @@ class PaperTrader:
                 status = order_result.get("status")
                 print(f"Live SELL {status} for {ticker} — local state not updated")
                 self._apply_live_order_result(
-                    "SELL", ticker, pos.shares, price, order_result, timestamp,
+                    "SELL", ticker, qty, price, order_result, timestamp,
                     {"reason": reason})
                 self._alert_order_failure("SELL", ticker, f"status={status}")
                 return None
             return self._apply_live_order_result(
-                "SELL", ticker, pos.shares, price, order_result, timestamp,
+                "SELL", ticker, qty, price, order_result, timestamp,
                 {"reason": reason})
 
         return self._book_sell(ticker, price, pos.shares, reason, timestamp,
                                self._commission(price * pos.shares))
 
-    def _broker_shares(self, ticker: str) -> int:
+    def _broker_shares(self, ticker: str, want: int = 1) -> int:
         """Shares of `ticker` the broker reports. Raises if it can't be read.
 
         The default positions read is cached at IBKR (stale or empty right
-        after a fill), so a ticker missing from it is re-read uncached
-        (get_position_shares) before the broker is taken to not hold it.
+        after a fill), so when it shows fewer than `want` shares the ticker
+        is re-read uncached (get_position_shares) and the larger of the two
+        counts is used — a short or unparseable uncached reply can then
+        never shrink what the cached read already showed.
         """
         rows = self.live_broker.get_positions() or []
         held = sum(int(p.get("shares") or 0) for p in rows if p.get("ticker") == ticker)
-        if held > 0:
+        if held >= want:
             return held
         fresh = getattr(self.live_broker, "get_position_shares", None)
         if callable(fresh):
             try:
-                return int(fresh(ticker))
+                return max(held, int(fresh(ticker)))
             except Exception as e:
                 print(f"Uncached broker position read for {ticker} failed: {e}")
         return held
+
+    def _alert_qty_mismatch(self, ticker: str, local: int, held: int, qty: int,
+                            reason: str, timestamp: str) -> None:
+        """Alert (once per ticker per day) that ledger and broker share
+        counts differ for a position being sold."""
+        today = timestamp[:10]
+        if held < local:
+            effect = (f"selling {qty} (all the broker holds); the ledger keeps "
+                      f"{local - qty} the broker does not report")
+        else:
+            effect = (f"selling the ledger's {qty}; {held - qty} more stay at "
+                      f"the broker, untracked")
+        print(f"Live SELL {ticker} ({reason}): ledger {local} vs broker {held} — {effect}")
+        if self._qty_mismatch_alerted.get(ticker) == today:
+            return
+        self._qty_mismatch_alerted[ticker] = today
+        self._alert_live(
+            f"Live SELL share mismatch: {ticker}",
+            f"{reason} SELL for {ticker}: ledger holds {local} shares, broker "
+            f"reports {held} — {effect}. Check reconcile. "
+            f"(No repeat of this alert today.)")
 
     def _alert_not_held(self, ticker: str, shares: int, reason: str,
                         timestamp: str) -> None:
