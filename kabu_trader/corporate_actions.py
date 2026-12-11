@@ -9,9 +9,13 @@ after we've opened the position. Without correction:
 - An ex-dividend price drop also looks like a small loss.
 
 This module fetches `.splits` and `.dividends` from yfinance for held tickers
-(weekly cadence, ~10 calls / week — trivial rate-limit footprint) and returns
-the events that occurred since each position's entry date. The PaperTrader
+(once a day per held ticker — trivial rate-limit footprint) and returns the
+events that occurred since each position was last adjusted. The PaperTrader
 then applies the adjustments to its state.
+
+The exit check also asks here, with `max_age`, when a position shows a loss
+too large for one cycle: that is what an unapplied split looks like, and it
+needs an answer that is minutes old, not a day.
 """
 
 from __future__ import annotations
@@ -27,34 +31,61 @@ from . import rate_limit
 
 
 class CorporateActionsTracker:
-    """Fetches stock splits and dividends from yfinance with a 7-day cache."""
+    """Fetches stock splits and dividends from yfinance, cached per ticker.
 
-    def __init__(self, cache_ttl: int = 7 * 24 * 3600):
+    The cache lives a little under a day. The monitor asks once a day, and
+    the 7 days this used to be meant that a split or dividend could go
+    unapplied for a week: long enough for an ex-dividend drop to eat into a
+    stop, and for a split to look like a crash.
+    """
+
+    def __init__(self, cache_ttl: int = 20 * 3600, retry_after: int = 600):
         self._cache: Dict[str, dict] = {}
         self._cache_time: Dict[str, float] = {}
         self._cache_ttl = cache_ttl
+        # A fetch that failed is not repeated before this many seconds: the
+        # exit check asks on every tick while a position looks split.
+        self._retry_after = retry_after
+        self._last_attempt: Dict[str, float] = {}
 
-    def get_actions_since(self, ticker: str, since_date: str) -> Optional[dict]:
+    def get_actions_since(self, ticker: str, since_date: str,
+                          max_age: Optional[float] = None) -> Optional[dict]:
         """Return any splits and dividends for ticker after `since_date`.
+
+        `max_age` (seconds) asks for an answer no older than that, fetching
+        again if the cached one is older. Without it the cache TTL applies.
 
         Returns:
             {"splits":    [{"date": "YYYY-MM-DD", "ratio": float}, ...],
              "dividends": [{"date": "YYYY-MM-DD", "amount": float}, ...]}
-            or None if rate-limited / fetch failed.
+            or None if rate-limited / fetch failed. None means "not known",
+            never "no events".
         """
         if rate_limit.is_cooling_down():
             return None
 
         now = time.time()
+        ttl = self._cache_ttl if max_age is None else min(self._cache_ttl, max_age)
         cached = self._cache.get(ticker)
         cache_age = now - self._cache_time.get(ticker, 0)
-        if cached is None or cache_age >= self._cache_ttl:
+        if cached is None or cache_age >= ttl:
+            if now - self._last_attempt.get(ticker, 0) < self._retry_after:
+                # The last fetch was moments ago and did not give a usable
+                # answer (a good one would still be in the cache).
+                return None
+            self._last_attempt[ticker] = now
             try:
                 stock = yf.Ticker(ticker)
                 splits = stock.splits
                 dividends = stock.dividends
             except Exception as e:
                 rate_limit.detect_and_record(e)
+                return None
+            if splits is None or dividends is None:
+                # yfinance logs a failed request and hands back None instead
+                # of raising. Caching that as "no events" hid every split and
+                # dividend of the ticker until the cache expired.
+                print(f"Corporate actions for {ticker}: no data returned")
                 return None
             cached = {"splits": splits, "dividends": dividends}
             self._cache[ticker] = cached
