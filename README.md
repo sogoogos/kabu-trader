@@ -207,11 +207,14 @@ python3 -m kabu_trader.cli monitor --paper
   The file is replaced atomically, and `state.json.prev` holds the ledger as
   it was one save earlier. If `state.json` is missing or damaged at start,
   the previous copy is loaded with a warning; if neither is usable the
-  monitor refuses to start rather than begin with an empty ledger
+  monitor refuses to start rather than begin with an empty ledger: it sends
+  a LINE + email alert (at most every 6 hours across restarts, marker file
+  `ledger_unusable.json`) and exits with status 2
 - With a live broker, a ledger loaded from its previous copy is **on hold**:
   the copy may lack the last order, so no order is sent (stops included) and
   nothing is saved. The monitor says so by LINE + email at start and once
-  per ticker per day when an exit is held back. To end the hold, compare
+  per ticker per day when an exit is held back, and in every daily summary.
+  To end the hold, compare
   positions and working orders with the broker (`reconcile`, `broker`), put
   the checked ledger in place as `state.json` (`cp state.json.prev
   state.json` if the copy matches) and restart the monitor. What happened

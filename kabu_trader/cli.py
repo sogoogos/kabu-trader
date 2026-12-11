@@ -168,21 +168,17 @@ def cmd_monitor(args):
 
     # Enable paper trading
     if args.paper:
-        from .paper_trader import DEFAULT_DATA_DIR, PaperTrader
         state_dir = Path(market["state_dir"]) if market["state_dir"] else None
+        marker_dir = _ledger_dir(state_dir)
 
         # Optional live broker. Off by default — must be explicitly enabled in config.
         live_broker = None
         broker_cfg = config.get("broker", {})
         if broker_cfg.get("enabled", False):
-            live_broker = _init_live_broker(
-                broker_cfg, monitor, state_dir or DEFAULT_DATA_DIR
-            )
+            live_broker = _init_live_broker(broker_cfg, monitor, marker_dir)
 
-        monitor.paper_trader = PaperTrader(
-            config["backtest"], state_dir=state_dir, live_broker=live_broker,
-            notify=(monitor._notify if live_broker is not None else None),
-            order_gate=(monitor._order_block_reason if live_broker is not None else None),
+        monitor.paper_trader = _open_ledger(
+            config["backtest"], monitor, state_dir, live_broker, marker_dir
         )
         monitor.line.paper_mode = True if live_broker is None else False
         summary = monitor.paper_trader.get_summary()
@@ -343,6 +339,21 @@ BROKER_INIT_EXIT_CODE = 2
 BROKER_ALERT_COOLDOWN_S = 6 * 3600
 BROKER_INIT_MARKER = "broker_init_failed.json"
 BROKER_READONLY_MARKER = "broker_readonly.json"
+# Same for a ledger that cannot be loaded (state.json and its previous copy
+# both unusable): same exit status, same rate limit.
+LEDGER_EXIT_CODE = BROKER_INIT_EXIT_CODE
+LEDGER_MARKER = "ledger_unusable.json"
+
+
+def _ledger_dir(state_dir) -> Path:
+    """The directory PaperTrader keeps the ledger in for this `state_dir`
+    (relative paths are relative to the project root, not to the cwd)."""
+    from .paper_trader import DEFAULT_DATA_DIR, PROJECT_ROOT
+
+    if not state_dir:
+        return DEFAULT_DATA_DIR
+    path = Path(state_dir)
+    return path if path.is_absolute() else PROJECT_ROOT / path
 
 
 def _broker_alert_due(marker: Path, now: float) -> bool:
@@ -473,6 +484,52 @@ def _init_live_broker(broker_cfg: dict, monitor, marker_dir: Path):
             f"orders will be submitted[/bold red]"
         )
     return broker
+
+
+def _open_ledger(backtest_cfg: dict, monitor, state_dir, live_broker,
+                 marker_dir: Path):
+    """Open the ledger for `monitor`, or stop the process.
+
+    PaperTrader raises LedgerError when state.json and its previous copy are
+    both unusable, rather than start empty over an existing ledger. Left to
+    itself that is a traceback and, under a restart policy, a restart about
+    once a minute: nothing manages the open positions and nobody is told.
+    So alert (rate-limited like the broker start-up alerts) and exit non-zero.
+    """
+    from .paper_trader import LedgerError, PaperTrader
+
+    marker = Path(marker_dir) / LEDGER_MARKER
+    name = monitor.market_name
+    try:
+        trader = PaperTrader(
+            backtest_cfg, state_dir=state_dir, live_broker=live_broker,
+            notify=(monitor._notify if live_broker is not None else None),
+            order_gate=(monitor._order_block_reason if live_broker is not None else None),
+        )
+    except LedgerError as e:
+        console.print(f"[bold red]Ledger unusable: {e}[/bold red]")
+        console.print(
+            "[bold red]Refusing to start without a ledger. The ledger files "
+            "were not touched; open positions are NOT being managed. "
+            f"Exiting with status {LEDGER_EXIT_CODE}.[/bold red]"
+        )
+        _broker_alert(
+            monitor, marker,
+            f"[kabu-trader {name}] Monitor NOT started: ledger unusable",
+            f"🚨 Monitor NOT started [{name}]\n"
+            f"\n"
+            f"The ledger could not be loaded.\n"
+            f"Reason: {e}\n"
+            f"\n"
+            f"The monitor exited without touching the ledger files. Open "
+            f"positions are NOT being managed (no stop-loss, no exits) until "
+            f"a usable state.json is in place; the next restart picks it up.\n"
+            f"Next reminder in {BROKER_ALERT_COOLDOWN_S // 3600}h if it is "
+            f"still failing.",
+        )
+        sys.exit(LEDGER_EXIT_CODE)
+    _clear_marker(marker)
+    return trader
 
 
 def cmd_reconcile(args):
