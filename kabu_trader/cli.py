@@ -636,35 +636,73 @@ def _shares_by_ticker(rows) -> dict:
 
 def _reconcile_broker_shares(broker, local: dict):
     """The broker's share counts to compare the ledger with, and a line for
-    the output when the two positions reads were not the same (else None).
+    the output about the positions reads when there is something to say
+    (else None).
 
     The default positions read is cached at IBKR: it can be stale or empty
     right after a fill and on a session's first call, and every reconcile
     run opens a new session. A difference that exists only in that read is
-    not drift. So when it disagrees with the ledger the uncached read is
-    made as well, and each ticker gets the larger of the two counts. That is
-    the rule the SELL path uses (PaperTrader._broker_shares): the uncached
-    reply can be short or unparseable, and must not shrink what the cached
-    read showed. If the uncached read fails, the cached one stands, as it
-    did before there was a second read.
+    not drift. So when it disagrees with the ledger:
+
+    1. The uncached listing is read as well and each ticker gets the larger
+       of the two counts. That is the rule the SELL path uses
+       (PaperTrader._broker_shares): the uncached reply can be short or
+       unparseable, and must not shrink what the cached read showed.
+    2. A ledger position that still differs is asked for by itself
+       (get_position_shares, matched on the contract id), again as the SELL
+       path does. The listing names its rows from a text field; this read
+       does not depend on that.
+    3. A row of the uncached listing under a ticker that neither the ledger
+       nor the cached read knows counts only if that listing holds more
+       shares than the other tickers account for. Otherwise it is a
+       position already counted, under a name that was not recognised.
+
+    A read that fails leaves the others standing.
     """
     cached = _shares_by_ticker(broker.get_positions())
     if cached == local:
         return cached, None
+    notes = []
     try:
-        fresh = _shares_by_ticker(broker.get_positions(fresh=True))
+        listed = _shares_by_ticker(broker.get_positions(fresh=True))
     except Exception as e:  # noqa: BLE001
-        return cached, (f"Positions: the uncached read failed ({type(e).__name__}: "
-                        f"{e}); compared with the cached read only")
-    merged = {t: max(cached.get(t, 0), fresh.get(t, 0), key=abs)
-              for t in set(cached) | set(fresh)}
+        listed = {}
+        notes.append(f"the uncached read failed ({type(e).__name__}: {e})")
+    merged = {t: max(cached.get(t, 0), listed.get(t, 0), key=abs)
+              for t in set(cached) | set(listed)}
+    fresh = dict(listed)        # per ticker, the larger of the uncached reads
+
+    read_one = getattr(broker, "get_position_shares", None)
+    if callable(read_one):
+        for t in sorted(local):
+            if merged.get(t, 0) == local[t]:
+                continue
+            try:
+                n = int(read_one(t))
+            except Exception as e:  # noqa: BLE001
+                notes.append(f"the uncached read of {t} failed ({type(e).__name__}: {e})")
+                continue
+            if abs(n) > abs(merged.get(t, 0)):
+                merged[t] = n
+                fresh[t] = n
+
+    unknown = sorted(t for t in listed if t not in local and t not in cached)
+    if unknown:
+        accounted = sum(abs(n) for t, n in merged.items() if t not in unknown)
+        if sum(abs(n) for n in listed.values()) <= accounted:
+            for t in unknown:
+                del merged[t]
+            notes.append(
+                "not counted from the uncached listing: "
+                + ", ".join(f"{t} ({listed[t]})" for t in unknown)
+                + ", it holds no more shares than the other tickers account for")
+
     differ = sorted(t for t in merged if cached.get(t, 0) != fresh.get(t, 0))
-    if not differ:
-        return merged, None
-    return merged, (
-        "Positions: cached / uncached read differ for "
-        + ", ".join(f"{t} ({cached.get(t, 0)} / {fresh.get(t, 0)})" for t in differ)
-        + "; the larger count is used")
+    if differ:
+        notes.insert(0, "cached / uncached read differ for "
+                     + ", ".join(f"{t} ({cached.get(t, 0)} / {fresh.get(t, 0)})" for t in differ)
+                     + "; the larger count is used")
+    return merged, ("Positions: " + "; ".join(notes)) if notes else None
 
 
 def cmd_reconcile(args):

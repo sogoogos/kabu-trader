@@ -1606,13 +1606,23 @@ LEDGER = {
 
 
 class ReconcileBroker:
-    """positions: the cached read; fresh: the uncached read (None = the
-    same as the cached one). Either can be an Exception."""
+    """positions: the cached listing; fresh: the uncached listing (None =
+    the same as the cached one). Either can be an Exception. by_id: what
+    the per-ticker uncached read (matched on the contract id) answers, a
+    dict or an Exception; None = the adapter has no such read."""
 
-    def __init__(self, positions, summary=None, connect=None, fresh=None):
+    def __init__(self, positions, summary=None, connect=None, fresh=None, by_id=None):
         self.positions = positions
         self.fresh = fresh
         self.reads = []
+        self.asked = []
+        if by_id is not None:
+            def get_position_shares(ticker, fresh=True):
+                self.asked.append(ticker)
+                if isinstance(by_id, Exception):
+                    raise by_id
+                return by_id.get(ticker, 0)
+            self.get_position_shares = get_position_shares
         self.summary = summary if summary is not None else {"TotalCashValue": 700000.0}
         self.connect_error = connect
         self.disconnected = 0
@@ -1864,8 +1874,8 @@ class ReconcileTests(unittest.TestCase):
         code, lines, _ = self._run(b)
         self.assertEqual(code, cli.RECONCILE_DRIFT_EXIT_CODE)       # as before the second read
         self.assertIn("local=100 (not at the broker)", lines[0])
-        self.assertIn("Positions: the uncached read failed (RuntimeError: portfolio2 503); "
-                      "compared with the cached read only", self.out.getvalue())
+        self.assertIn("Positions: the uncached read failed (RuntimeError: portfolio2 503)",
+                      self.out.getvalue())
         self.assertEqual(b.disconnected, 1)
 
     def test_an_adapter_without_an_uncached_read_still_reconciles(self):
@@ -1884,6 +1894,95 @@ class ReconcileTests(unittest.TestCase):
 
         code, lines, _ = self._run(Split({}))
         self.assertIsNone(code)
+
+    # --- the uncached listing names its rows from a text field ---
+
+    def test_a_ledger_position_is_confirmed_by_contract_id(self):
+        # Cached read empty, and the uncached listing shows the shares under
+        # a name that is not the ticker: no drift, and no phantom position.
+        b = ReconcileBroker({}, fresh={"TOYOTA.T": 100}, by_id={"7203.T": 100})
+        code, lines, emails = self._run(b)
+        self.assertIsNone(code)
+        self.assertEqual((lines, emails), ([], []))
+        self.assertEqual(b.asked, ["7203.T"])
+        out = self.out.getvalue()
+        self.assertIn("match", out)
+        self.assertNotIn("TOYOTA.T │", out)                 # not a row of the table
+        self.assertIn("Positions: cached / uncached read differ for 7203.T (0 / 100); "
+                      "the larger count is used; not counted from the uncached listing: "
+                      "TOYOTA.T (100), it holds no more shares", out)
+
+    def test_an_unrecognised_row_counts_when_the_listing_holds_more(self):
+        # 400 shares listed, 100 accounted for: something else is there.
+        b = ReconcileBroker({}, fresh={"TOYOTA.T": 100, "SONY.T": 300},
+                            by_id={"7203.T": 100})
+        code, lines, _ = self._run(b)
+        self.assertEqual(code, 1)
+        self.assertIn("SONY.T: broker=300 (not in local)", lines[0])
+        self.assertNotIn("7203.T Toyota:", lines[0])
+        self.assertNotIn("not counted", lines[0])
+
+    def test_an_unrecognised_row_boundary_is_the_share_total(self):
+        for listed, drift in (({"X.T": 100}, False), ({"X.T": 101}, True)):
+            with self.subTest(listed=listed):
+                b = ReconcileBroker({}, fresh=listed, by_id={"7203.T": 100})
+                code, lines, _ = self._run(b)
+                self.assertEqual(code, 1 if drift else None)
+
+    def test_only_rows_nobody_knows_can_be_left_out(self):
+        # A ticker the cached read shows is not "unrecognised", however few
+        # shares the uncached listing holds.
+        b = ReconcileBroker({"7203.T": 100, "6758.T": 50}, fresh={"6758.T": 50})
+        code, lines, _ = self._run(b)
+        self.assertEqual(code, 1)
+        self.assertIn("6758.T: broker=50 (not in local)", lines[0])
+        self.assertNotIn("not counted", lines[0])
+        # Nor is a ticker the ledger holds.
+        b = ReconcileBroker({"6758.T": 300}, fresh={"7203.T": 100})
+        code, lines, _ = self._run(b)
+        self.assertEqual(code, 1)
+        self.assertIn("6758.T: broker=300 (not in local)", lines[0])
+        self.assertNotIn("7203.T Toyota:", lines[0])
+        self.assertNotIn("not counted", lines[0])
+
+    def test_a_ticker_that_already_matches_is_not_asked_for_again(self):
+        b = ReconcileBroker({}, fresh={"7203.T": 100}, by_id={"7203.T": 100})
+        code, _, _ = self._run(b)
+        self.assertIsNone(code)
+        self.assertEqual(b.asked, [])
+        b = ReconcileBroker({"7203.T": 100}, by_id={"7203.T": 100})
+        self._run(b)
+        self.assertEqual((b.reads, b.asked), ([False], []))
+
+    def test_the_read_by_contract_id_cannot_shrink_a_count(self):
+        b = ReconcileBroker({"7203.T": 200}, by_id={"7203.T": 0})
+        code, lines, _ = self._run(b)
+        self.assertEqual(code, 1)
+        self.assertIn("7203.T Toyota: local=100, broker=200", lines[0])
+        self.assertEqual(b.asked, ["7203.T"])
+
+    def test_a_failed_read_by_contract_id_leaves_the_listing_result(self):
+        b = ReconcileBroker({}, by_id=ConnectionError("conid lookup down"))
+        code, lines, _ = self._run(b)
+        self.assertEqual(code, cli.RECONCILE_DRIFT_EXIT_CODE)
+        self.assertIn("local=100 (not at the broker)", lines[0])
+        self.assertIn("Positions: the uncached read of 7203.T failed "
+                      "(ConnectionError: conid lookup down)", lines[0])
+
+    def test_every_read_failing_but_the_first_is_still_a_result(self):
+        b = ReconcileBroker({}, fresh=RuntimeError("portfolio2 503"),
+                            by_id=RuntimeError("portfolio2 503"))
+        code, lines, _ = self._run(b)
+        self.assertEqual(code, 1)
+        self.assertIn("Positions: the uncached read failed (RuntimeError: portfolio2 503); "
+                      "the uncached read of 7203.T failed (RuntimeError: portfolio2 503)",
+                      lines[0])
+
+    def test_the_listing_fails_and_the_read_by_contract_id_finds_the_shares(self):
+        b = ReconcileBroker({}, fresh=RuntimeError("portfolio2 503"), by_id={"7203.T": 100})
+        code, lines, _ = self._run(b)
+        self.assertIsNone(code)
+        self.assertEqual(lines, [])
 
     def test_the_alert_says_when_the_reads_are_in_doubt(self):
         nothing = "The broker reported no positions at all."
@@ -2042,6 +2141,20 @@ class ExitLoopTests(_LedgerCase):
             "[kabu-trader] Live SELL FAILED: 1111.T",
             "[kabu-trader] Live SELL still failing: 1111.T (31 attempts)",
         ])
+
+    def test_an_exit_that_starts_raising_is_a_new_kind_of_failure(self):
+        # Refused for five minutes (one alert), then the reply cannot be
+        # booked: that is news, not a repeat to hold back for 30 minutes.
+        b, t = self._two(("1111.T", dict(REJECTED)), ("2222.T", FILLED))
+        for i in range(5):
+            self._check(t, i)
+        b.replies["1111.T"] = self.POISON
+        self._check(t, 5)
+        self.assertEqual(self.subjects(), [
+            "[kabu-trader] Live SELL FAILED: 1111.T",
+            "[kabu-trader] Live SELL failing for a new reason: 1111.T",
+        ])
+        self.assertIn("an unexpected error (ValueError", self.alerts()[1][1])
 
     def test_an_error_that_cannot_be_reported_does_not_stop_the_loop_either(self):
         b, t = self._two(("1111.T", self.POISON), ("2222.T", FILLED))

@@ -633,7 +633,7 @@ The reconcile exits 0 when local matches broker (positions held by both with sam
 
 It exits 2, also with an alert, when the comparison could not be made (ledger unusable, broker unreachable).
 
-The broker's default positions read is cached on IBKR's side and can be stale or empty right after a fill or at the start of a session. When it disagrees with the ledger, reconcile reads the positions a second time, uncached, and uses the larger count per ticker (the rule the SELL path uses); a line starting with `Positions:` says so when the two reads differ. A difference on a ticker whose order the ledger still tracks is reported like any other, with a note that a fill may not be booked yet.
+The broker's default positions read is cached on IBKR's side and can be stale or empty right after a fill or at the start of a session. When it disagrees with the ledger, reconcile reads the positions a second time, uncached, and uses the larger count per ticker (the rule the SELL path uses); a ledger position that still differs is also asked for by its contract id. A line starting with `Positions:` says so when the reads differ or one of them failed. A difference on a ticker whose order the ledger still tracks is reported like any other, with a note that a fill may not be booked yet.
 
 The cash difference is always printed (`Cash: ledger minus broker = …`, the broker figure being `TotalCashValue`; the balances themselves are not printed) but only alerted on when `broker.reconcile_cash_tolerance` is set. The two are not expected to match to the yen: the ledger credits a dividend at its ex-date and the broker pays it weeks later. Watch the printed difference for a while before choosing a tolerance.
 
