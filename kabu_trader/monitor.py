@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 import json
+import traceback
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -28,10 +29,22 @@ from .earnings_tracker import EarningsTracker
 from .corporate_actions import CorporateActionsTracker
 from .paper_trader import PaperTrader
 from .market_calendar import calendar_available, holiday_name, is_trading_day
+from .brokers import is_webapi
 
 # How old a corporate-actions answer may be when the exit check needs to know
 # whether a large loss is a split (see Monitor.fresh_corporate_actions).
 FRESH_ACTIONS_MAX_AGE_S = 600
+
+
+# Name of the exit-check step in failure alerts (see Monitor._report_failure).
+EXIT_CHECK = "Exit check"
+# Longest gap between two alerts about the same failing step.
+ERROR_ALERT_MAX_INTERVAL_S = 24 * 3600
+
+
+def _span(seconds: float) -> str:
+    """'45 min' / '2 h' for an alert text."""
+    return f"{seconds / 3600:g} h" if seconds >= 3600 else f"{seconds / 60:g} min"
 
 
 # Midday break with no continuous trading, per market (local time). A MKT
@@ -43,6 +56,13 @@ _DEFAULT_LUNCH_BREAK = {"JP": ("11:30", "12:30")}
 
 class Monitor:
     """Real-time monitor that watches stocks and generates alerts."""
+
+    # State of _report_failure. Class-level defaults so that it also works on
+    # a monitor that never ran __init__ (tests build them piece by piece).
+    # "<step>:<error type>" -> {"count", "unreported", "alerted_at"}
+    _failure_alerts: Optional[dict] = None
+    # (YYYY-MM-DD, failures that day), for the daily summary.
+    _failures_on: tuple = ("", 0)
 
     def __init__(
         self,
@@ -178,6 +198,108 @@ class Monitor:
             return line_ok or email_ok
         return line_ok
 
+    def _report_failure(self, where: str, exc: BaseException) -> None:
+        """A step of the loop raised: log it, count it, alert, carry on.
+
+        Nothing caught exceptions in the loop before, so any of them ended
+        the process. The restart policy brought it back, but without what the
+        monitor keeps in memory: which BUYs were rejected today, which alerts
+        already went out, when the refreshes last ran. And when the cause
+        came back on every start (a malformed LLM reply, an undefined name
+        after each trade) the monitor restarted about once a minute and
+        nobody was told.
+
+        Alerts on LINE and email the first time a step fails with a given
+        kind of error. While it keeps failing the alert repeats after
+        monitor.error_alert_repeat_seconds (default one hour), then after
+        twice that, and so on up to once a day: a step that fails on every
+        round for days must not use up LINE's monthly quota. The exit check
+        is the exception and repeats at the base interval: it only runs in
+        trading hours and a stop that may not fire is worth an hourly alert.
+        Never raises.
+        """
+        try:
+            self._report_failure_unguarded(where, exc)
+        except Exception as e:  # noqa: BLE001 - the reporter must not end the loop
+            try:
+                print(f"Could not report the failure of {where} ({exc!r}): {e!r}")
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _report_failure_unguarded(self, where: str, exc: BaseException) -> None:
+        kind = type(exc).__name__
+        frames = traceback.extract_tb(exc.__traceback__)
+        # print, not console.print: an error text containing "[...]" is rich
+        # markup and would raise from inside the handler.
+        print(f"MONITOR ERROR: {where} failed: {kind}: {exc}")
+        print("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)).rstrip())
+
+        today = datetime.now(self.tz).strftime("%Y-%m-%d")
+        day, n = self._failures_on
+        self._failures_on = (today, n + 1 if day == today else 1)
+
+        if self._failure_alerts is None:
+            self._failure_alerts = {}
+        state = self._failure_alerts.setdefault(
+            f"{where}:{kind}",
+            {"count": 0, "unreported": 0, "alerted_at": None, "interval": 0.0})
+        state["count"] += 1
+        state["unreported"] += 1
+        try:
+            repeat = max(0.0, float(
+                self.monitor_config.get("error_alert_repeat_seconds", 3600)))
+        except (TypeError, ValueError):
+            repeat = 3600.0
+        now = time.time()
+        last = state["alerted_at"]
+        if last is not None and 0 <= now - last < state["interval"]:
+            return
+        if last is None or where == EXIT_CHECK:
+            state["interval"] = repeat
+        else:
+            state["interval"] = min(state["interval"] * 2,
+                                    max(repeat, ERROR_ALERT_MAX_INTERVAL_S))
+
+        text = str(exc)
+        if len(text) > 300:
+            text = text[:300] + "..."
+        origin = " <- ".join(
+            f"{Path(f.filename).name}:{f.lineno} {f.name}" for f in reversed(frames[-3:]))
+        if state["count"] == 1:
+            subject = f"[kabu-trader {self.market_name}] Monitor error: {where}"
+            counted = "First failure of this kind since the monitor started."
+        else:
+            subject = (f"[kabu-trader {self.market_name}] Monitor error: {where} "
+                       f"(x{state['count']})")
+            counted = (f"{state['count']} failures of this kind since the monitor "
+                       f"started, {state['unreported']} since the last alert.")
+        msg = (
+            f"🚨 Monitor error [{self.market_name}]\n"
+            f"\n"
+            f"{where} failed: {kind}: {text}\n"
+            + (f"At: {origin}\n" if origin else "")
+            + (f"Stop-loss and other exits may NOT be executing while this "
+               f"goes on.\n" if where == EXIT_CHECK else "")
+            + f"\n"
+            f"The monitor keeps running and tries this step again on its "
+            f"next round. {counted}\n"
+            f"Next alert for this error in {_span(state['interval'])} if it "
+            f"keeps happening. The full traceback is in the container log."
+        )
+        state["alerted_at"] = now
+        state["unreported"] = 0
+        self._notify(subject, msg, force_email=True)
+
+    def _step(self, where: str, fn, *args) -> bool:
+        """Run one step of the loop; a failure is reported and does not stop
+        the steps after it. True if the step completed."""
+        try:
+            fn(*args)
+            return True
+        except Exception as e:  # noqa: BLE001 - see _report_failure
+            self._report_failure(where, e)
+            return False
+
     def _check_broker_health(self) -> None:
         """Watchdog: alert via LINE if the IBKR Gateway is offline during trading hours.
 
@@ -216,16 +338,33 @@ class Monitor:
             )
             if should_alert:
                 mins = int(downtime / 60)
-                subject = f"[kabu-trader {self.market_name}] IBKR Gateway DOWN ({mins}m)"
+                what = self._broker_label
+                subject = f"[kabu-trader {self.market_name}] {what} DOWN ({mins}m)"
+                if is_webapi(broker_cfg):
+                    # OAuth: there is no Gateway to restart and no login to
+                    # approve. The adapter reconnects and re-establishes the
+                    # brokerage session on every check by itself.
+                    advice = (
+                        f"No orders can be sent while this lasts; exits that "
+                        f"are due are retried on every check.\n"
+                        f"The adapter reconnects by itself (OAuth: no Gateway, "
+                        f"no login or 2FA to approve). If it does not recover, "
+                        f"the reason above and the container log say why; "
+                        f"docs/IBKR_OAUTH_SETUP.md lists the errors seen so far."
+                    )
+                else:
+                    advice = (
+                        f"Likely cause: missed 2FA approval after nightly logout.\n"
+                        f"Fix: ssh kabu-ec2 'docker restart ib-gateway' then approve\n"
+                        f"the IB Key push on your phone within 30s."
+                    )
                 msg = (
-                    f"🚨 IBKR Gateway DOWN [{self.market_name}]\n"
+                    f"🚨 {what} DOWN [{self.market_name}]\n"
                     f"\n"
                     f"API unreachable for {mins} min during trading hours.\n"
                     f"Reason: {reason}\n"
                     f"\n"
-                    f"Likely cause: missed 2FA approval after nightly logout.\n"
-                    f"Fix: ssh kabu-ec2 'docker restart ib-gateway' then approve\n"
-                    f"the IB Key push on your phone within 30s."
+                    f"{advice}"
                 )
                 if self._notify(subject, msg, force_email=True):
                     self.console.print(
@@ -234,9 +373,10 @@ class Monitor:
                 self._broker_alerted_at = now
         else:
             if self._broker_alerted_at > 0:
-                subject = f"[kabu-trader {self.market_name}] IBKR Gateway RECOVERED"
+                what = self._broker_label
+                subject = f"[kabu-trader {self.market_name}] {what} RECOVERED"
                 msg = (
-                    f"✅ IBKR Gateway RECOVERED [{self.market_name}]\n"
+                    f"✅ {what} RECOVERED [{self.market_name}]\n"
                     f"\n"
                     f"API is responsive again. Trading resumed."
                 )
@@ -244,6 +384,13 @@ class Monitor:
                 self.console.print(f"[bold green]Broker recovered; recovery alert sent[/bold green]")
             self._broker_down_since = None
             self._broker_alerted_at = 0.0
+
+    @property
+    def _broker_label(self) -> str:
+        """What the configured broker connection is called in alerts."""
+        if is_webapi(self.config.get("broker", {})):
+            return "IBKR Web API"
+        return "IBKR Gateway"
 
     def _is_trading_day(self, now: Optional[datetime] = None) -> bool:
         """True if the exchange is open today: not a weekend, exchange
@@ -503,7 +650,9 @@ class Monitor:
         Fires once per trading day, shortly after the market closes. Uses the
         data fetcher's cache for current prices — no extra HTTP calls.
         """
-        if not self.line.enabled or not self.paper_trader:
+        # Either channel will do: _notify falls back to email when LINE is
+        # off or over its quota. This used to require LINE.
+        if not (self.line.enabled or self.email.enabled) or not self.paper_trader:
             return
 
         now = datetime.now(self.tz)
@@ -561,6 +710,16 @@ class Monitor:
             msg += ("\n⚠️ ON HOLD: the ledger was loaded from its previous "
                     "copy; no orders are sent until a checked state.json is "
                     "in place and the monitor is restarted")
+        if getattr(self.paper_trader, "save_failing", False) is True:
+            msg += ("\n⚠️ LEDGER NOT SAVED: the last save failed (disk full or "
+                    "read-only?). No new positions are opened until a save "
+                    "works; what happened since is lost on a restart")
+        failed_day, failed = self._failures_on
+        if failed_day == today and failed:
+            # Each kind of failure alerts once and then at growing
+            # intervals, so the alerts do not show how often it happened.
+            msg += (f"\n⚠️ Loop errors today: {failed} (a step of the monitor "
+                    f"raised; see the alerts and the container log)")
         subject = f"[kabu-trader {self.market_name}] Daily summary {today}"
         if self._notify(subject, msg):
             self._last_summary_date = today
@@ -590,6 +749,28 @@ class Monitor:
             return
         today = now.strftime("%Y-%m-%d")
         if self._last_sunday_reminder_date == today:
+            return
+
+        if is_webapi(self.config.get("broker", {})):
+            # No Gateway and no IB Key push with OAuth: say what is true.
+            subject = f"[kabu-trader {self.market_name}] Sunday reminder — market opens tomorrow"
+            msg = (
+                f"⏰ Sunday Reminder [{self.market_name}]\n"
+                f"\n"
+                f"Tomorrow's market opens at {self.monitor_config['trading_hours_start']} "
+                f"{self.monitor_config['timezone']} (if it is a trading day).\n"
+                f"The broker connection is the IBKR Web API (OAuth): there is "
+                f"no Gateway to restart and no login to approve. The watchdog "
+                f"checks the API from 30 min before the open and alerts if it "
+                f"stays down.\n"
+                f"\n"
+                f"This message also shows that the monitor is running."
+            )
+            if self._notify(subject, msg):
+                self._last_sunday_reminder_date = today
+                self.console.print(
+                    f"[bold cyan]Sunday reminder sent for {self.market_name}[/bold cyan]"
+                )
             return
 
         subject = f"[kabu-trader {self.market_name}] Sunday reminder — verify Gateway for Monday open"
@@ -1131,7 +1312,9 @@ class Monitor:
         try:
             self._run_fast_stop_check()
         except Exception as e:  # noqa: BLE001 - never break the refresh
-            self.console.print(f"[yellow]Fast stop-check during refresh failed: {e}[/yellow]")
+            # Reported like any other failed step: an exit check that fails
+            # is a stop that may not fire.
+            self._report_failure(EXIT_CHECK, e)
         finally:
             self._in_fast_stop = False
 
@@ -1148,7 +1331,9 @@ class Monitor:
             time.sleep(chunk)
             remaining -= chunk
             if remaining > 0:
-                self._run_fast_stop_check()
+                # Guarded: an exception here used to end the process, and the
+                # exit check is the last thing that should stop running.
+                self._step(EXIT_CHECK, self._run_fast_stop_check)
                 self._last_fast_stop = time.monotonic()
 
     def _execute_paper_trades(self, prices: list):
@@ -1279,6 +1464,10 @@ class Monitor:
         self.console.print("\n[bold]Fetching data...[/bold]")
         self._check_broker_health()
         self._check_breaking_news()
+        self._trade_cycle()
+
+    def _trade_cycle(self):
+        """Signals, trades and the status tables of one full cycle."""
         self._analyze_signals()
         self._send_line_alerts()
 
@@ -1324,27 +1513,45 @@ class Monitor:
 
         try:
             while True:
-                if self._is_trading_hours():
-                    self.run_once()
-                else:
-                    # Outside market hours: still check for breaking news.
-                    # Also book closing-auction fills / expiries of orders
-                    # left working at the close (status queries, no orders).
-                    self._poll_pending_orders()
-                    self._check_breaking_news()
-                    self._refresh_sentiment()
-                    self._refresh_earnings()
-                    self._check_corporate_actions()
-                    self._send_daily_summary()
-                    self._send_sunday_reminder()
-                    self._check_broker_health()  # active 30 min before open
-                    self._check_gap_risk()  # pre-open overnight gap-down alert
-                    self._auto_retrain()
-                    now = datetime.now(self.tz).strftime("%H:%M:%S")
-                    self.console.print(
-                        f"[dim][{now}] Market closed. Watching for news...[/dim]"
-                    )
-
+                # _run_cycle guards its steps one by one; this catches what
+                # is left (the hours check, a status line). Either way the
+                # sleep below runs, so a round that fails at once cannot
+                # turn into a busy loop.
+                self._step("Monitor cycle", self._run_cycle)
                 self._sleep_with_fast_stops(interval)
         except KeyboardInterrupt:
             self.console.print("\n[bold]Monitor stopped.[/bold]")
+
+    def _run_cycle(self):
+        """One round of the continuous loop. Each step runs under _step, so
+        a step that fails is reported and the others still run."""
+        if self._is_trading_hours():
+            self.console.print("\n[bold]Fetching data...[/bold]")
+            self._step("Broker health check", self._check_broker_health)
+            self._step("Breaking-news check", self._check_breaking_news)
+            # One step: trading on signals that were only half analysed is
+            # worse than skipping this round.
+            if not self._step("Trading cycle", self._trade_cycle):
+                # The cycle's own exit check may not have been reached, and
+                # the one in the sleep below only runs when
+                # fast_stop_interval_seconds is set: without this a cycle
+                # that fails on every round would leave no exit check at all.
+                self._step(EXIT_CHECK, self._run_fast_stop_check)
+            return
+        # Outside market hours: still check for breaking news. Also book
+        # closing-auction fills / expiries of orders left working at the
+        # close (status queries, no orders).
+        self._step("Working-order check", self._poll_pending_orders)
+        self._step("Breaking-news check", self._check_breaking_news)
+        self._step("Sentiment refresh", self._refresh_sentiment)
+        self._step("Earnings refresh", self._refresh_earnings)
+        self._step("Corporate-actions check", self._check_corporate_actions)
+        self._step("Daily summary", self._send_daily_summary)
+        self._step("Sunday reminder", self._send_sunday_reminder)
+        self._step("Broker health check", self._check_broker_health)  # active 30 min before open
+        self._step("Gap-risk check", self._check_gap_risk)  # pre-open overnight gap-down alert
+        self._step("Model retrain", self._auto_retrain)
+        now = datetime.now(self.tz).strftime("%H:%M:%S")
+        self.console.print(
+            f"[dim][{now}] Market closed. Watching for news...[/dim]"
+        )

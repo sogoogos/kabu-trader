@@ -317,14 +317,22 @@ class SaveOnlyWhenChangedTests(unittest.TestCase):
             t._save()            # the disk is back: the next save carries it
             self.assertEqual(_trader(tmp).positions["7203.T"].high_water_mark, 1040.0)
 
-    def test_a_failed_save_after_a_sale_still_raises(self):
+    def test_a_failed_save_after_a_sale_is_flagged_not_raised(self):
+        # It used to raise, which ended the process. The monitor loop now
+        # survives exceptions (#41), so raising would only keep the sale
+        # from being announced and the other exits from being checked.
         with tempfile.TemporaryDirectory() as tmp:
             t = _ledger_with_position(tmp)
             full = OSError(28, "No space left on device")
             with mock.patch.object(paper_trader, "_atomic_write", side_effect=full):
-                with self.assertRaises(OSError):
-                    t.check_stop_loss_take_profit({"7203.T": 900.0}, TS)   # stop-loss
+                (sale,) = t.check_stop_loss_take_profit({"7203.T": 900.0}, TS)   # stop-loss
+            self.assertEqual(sale["reason"], "stop_loss")
             self.assertNotIn("7203.T", t.positions)      # sold in memory
+            self.assertTrue(t.save_failing)
+            self.assertIn("7203.T", _trader(tmp).positions)     # not on disk yet
+            t._save()                                    # the disk is back
+            self.assertFalse(t.save_failing)
+            self.assertNotIn("7203.T", _trader(tmp).positions)
 
     def test_an_exit_check_that_changes_nothing_writes_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:

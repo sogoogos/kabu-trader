@@ -7,6 +7,7 @@ that feed into the composite trading signal.
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from pathlib import Path
@@ -65,6 +66,18 @@ Scoring guide (be conservative — most news is 0 or ±1):
 -    0: neutral / no clear direction"""
 
 
+def _number(value) -> Optional[float]:
+    """`value` as a finite float, or None if it is not a number (None, text
+    that is not numeric, a list, NaN, infinity, a bool)."""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
 class LLMSentimentAnalyzer:
     """Analyzes stock news sentiment using OpenAI API."""
 
@@ -89,7 +102,16 @@ class LLMSentimentAnalyzer:
 
         try:
             from openai import OpenAI
-            self.client = OpenAI(api_key=self.api_key)
+            # The client's defaults are a 600 s read timeout and 2 retries: a
+            # reply that stalls could hold the (single-threaded) monitor, and
+            # with it the exit checks, for half an hour. A batch reply takes
+            # seconds; a call that times out is skipped like any failed call
+            # and its tickers are asked again at the next refresh.
+            self.client = OpenAI(
+                api_key=self.api_key,
+                timeout=config.get("timeout_seconds", 60),
+                max_retries=config.get("max_retries", 1),
+            )
         except ImportError:
             print("Warning: openai package not installed. Run: pip install openai")
             self.enabled = False
@@ -261,14 +283,30 @@ class LLMSentimentAnalyzer:
                 print(f"LLM batch analysis failed: {e}")
             return {}
 
+        if not isinstance(parsed, dict):
+            print(f"LLM batch analysis failed: reply is a "
+                  f"{type(parsed).__name__}, not an object")
+            return {}
+
         results: Dict[str, dict] = {}
         now = time.time()
         for ticker in ticker_news:
             entry = parsed.get(ticker)
             if not isinstance(entry, dict):
                 continue
-            score = max(-5, min(5, int(entry.get("score", 0))))
-            confidence = max(0.0, min(1.0, float(entry.get("confidence", 0.5))))
+            # The reply is model output: "score": null, "3 (bullish)" or
+            # "confidence": "high" do happen. Converting them used to raise
+            # out of the refresh and, nothing catching it, end the monitor.
+            # Such an entry is dropped; the others in the batch are kept.
+            score_f = _number(entry.get("score", 0))
+            confidence_f = _number(entry.get("confidence", 0.5))
+            if score_f is None or confidence_f is None:
+                print(f"LLM batch: unusable entry for {ticker} skipped "
+                      f"(score={entry.get('score')!r}, "
+                      f"confidence={entry.get('confidence')!r})")
+                continue
+            score = max(-5, min(5, int(score_f)))
+            confidence = max(0.0, min(1.0, confidence_f))
             result = {
                 "score": score,
                 "confidence": confidence,

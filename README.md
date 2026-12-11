@@ -611,7 +611,7 @@ Why: IB Gateway's API enforces a TrustedIPs filter. Gateway's JVM listens IPv6 d
 
 ### Daily reconciliation (recommended)
 
-After each session, diff local positions against the live broker and get a LINE alert on drift:
+After each session, diff local positions (and cash) against the live broker and get an alert on drift, on LINE and by email:
 
 ```bash
 # manual one-off
@@ -622,12 +622,28 @@ docker compose exec kabu-trader-jp python -m kabu_trader.cli reconcile
 (crontab -l 2>/dev/null; echo "30 6 * * 1-5 cd ~/kabu-trader && /usr/bin/docker compose exec -T kabu-trader-jp python -m kabu_trader.cli reconcile >> /tmp/reconcile.log 2>&1") | crontab -
 ```
 
-The reconcile exits 0 when local matches broker (positions held by both with same share count). It exits 1 and pushes a LINE message when:
+The reconcile exits 0 when local matches broker (positions held by both with same share count). It exits 1 and alerts on LINE **and** by email when:
 
 - A ticker is in both but with different shares (real drift)
 - A ticker is at the broker but not local (broker has something we don't know about)
+- A ticker is local but not at the broker (a live SELL for it is refused, so its stop cannot execute)
+- Cash differs by more than `broker.reconcile_cash_tolerance`, if that is set
 
-Local-only positions (e.g. ones opened before the broker was wired in) are reported but not alerted on.
+It exits 2, also with an alert, when the comparison could not be made (ledger unusable, broker unreachable).
+
+The cash difference is always printed (`Cash: ledger minus broker = …`, the broker figure being `TotalCashValue`; the balances themselves are not printed) but only alerted on when `broker.reconcile_cash_tolerance` is set. The two are not expected to match to the yen: the ledger credits a dividend at its ex-date and the broker pays it weeks later. Watch the printed difference for a while before choosing a tolerance.
+
+### Alerts when something fails
+
+| Situation | Alert | Setting |
+|---|---|---|
+| A live SELL fails (broker positions unreadable, order refused, order ended unfilled) | First failure, then every 30 min while it keeps failing; at once when it starts failing in a different way. The exit itself is retried on every check | `backtest.sell_failure_alert_repeat_minutes` (default 30; 0 = every failure) |
+| A step of the monitor loop raises | First time per step and kind of error, then after 1 h, 2 h, 4 h … up to once a day while it keeps failing (the exit check: every hour). The loop keeps running, and the daily summary counts the day's errors | `monitor.error_alert_repeat_seconds` (default 3600, the first interval) |
+| Broker API down in the watchdog window | After 5 min, then every 30 min, and once on recovery | `broker.health_alert_after_seconds`, `broker.health_alert_repeat_seconds` |
+
+All of these go to LINE and email. Because the loop now survives a failed step, one more rule applies: while the ledger cannot be saved (disk full, read-only filesystem) no new position is opened, since a position that exists only in memory is lost on a restart. Exits go on and are announced as usual; an alert says `Ledger could NOT be saved` (at most hourly) and another one when it is saved again, and the daily summary says `LEDGER NOT SAVED` meanwhile. Do not restart the monitor in that state before the cause is fixed.
+
+Two timeouts keep a stalled connection from holding the (single-threaded) loop, and with it the exit checks: `line.timeout_seconds` (default 10) and `llm_sentiment.timeout_seconds` (default 60, with `llm_sentiment.max_retries`, default 1).
 
 ### Known gotchas
 
