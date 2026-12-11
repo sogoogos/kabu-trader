@@ -428,6 +428,35 @@ class ReviewFixTests(unittest.TestCase):
             self.assertEqual(notify.call_count, 1)
             self.assertIn("blocked by a working BUY", notify.call_args.args[0])
 
+    def test_b_readonly_broker_skips_the_cancel_and_keeps_the_alert(self):
+        # Issue #40: read-only is a configured state, not a cancel failure.
+        # The cancel is not attempted and nothing alerts — and the one-time
+        # alert is not used up, so a cancel that really fails after read-only
+        # is lifted is still reported.
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(time, "sleep"):
+            b = FakeBroker()
+            t, notify = self._partly_filled_buy(tmp, b)
+            b.readonly = True
+            for minute in (5, 6, 7):
+                t.check_stop_loss_take_profit({"6762.T": 900.0}, f"2026-12-10 10:0{minute}:00")
+            self.assertEqual(b.cancelled, [])
+            self.assertEqual(len(b.placed), 1)
+            self.assertEqual(notify.call_count, 0)
+            state = json.loads((Path(tmp) / "state.json").read_text())
+            order = state["pending_orders"]["6762.T"]
+            self.assertFalse(order.get("cancel_alerted"))
+            self.assertFalse(order.get("cancel_requested_at"))
+            # Restart with read-only off; the broker rejects the cancel.
+            b.readonly = False
+            b.on_cancel = RuntimeError("cancel rejected")
+            t, notify = _trader(tmp, b, position_size_pct=0.3)
+            for minute in (8, 9):
+                t.check_stop_loss_take_profit({"6762.T": 900.0}, f"2026-12-10 10:0{minute}:00")
+            self.assertEqual(b.cancelled, ["31", "31"])
+            self.assertEqual(notify.call_count, 1)
+            self.assertIn("blocked by a working BUY", notify.call_args.args[0])
+
     def test_b_working_sell_still_blocks_a_second_sell(self):
         with tempfile.TemporaryDirectory() as tmp:
             b = FakeBroker({"7203.T": 100})

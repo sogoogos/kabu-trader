@@ -146,6 +146,18 @@ class IBKRBroker:
 
     # --- orders ---
 
+    def _refuse_if_readonly(self, what: str) -> None:
+        """Raise before anything is sent when the adapter is read-only.
+
+        Same guard as the Web API adapter, so `broker.readonly` means the same
+        thing whichever adapter is configured and does not depend on the
+        Gateway's own "Read-Only API" setting.
+        """
+        if self.readonly:
+            raise PermissionError(
+                f"broker.readonly is true: {what} not sent to IBKR"
+            )
+
     def place_order(
         self, ticker: str, side: str, shares: int,
         order_type: str = "MKT", limit_price: Optional[float] = None,
@@ -162,6 +174,7 @@ class IBKRBroker:
             filled yet by the time polling times out — the caller should fall
             back to its own price/share estimate in that case.
         """
+        self._refuse_if_readonly(f"{side} {shares} {ticker}")
         from ib_insync import MarketOrder, LimitOrder
         self._ensure()
         contract = self._make_contract(ticker)
@@ -228,6 +241,7 @@ class IBKRBroker:
                 "avg_fill_price": 0.0}
 
     def cancel_order(self, order_id: int) -> bool:
+        self._refuse_if_readonly(f"cancel of order {order_id}")
         self._ensure()
         with self._lock:
             for trade in self._ib.openTrades():
