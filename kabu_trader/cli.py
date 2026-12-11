@@ -168,21 +168,17 @@ def cmd_monitor(args):
 
     # Enable paper trading
     if args.paper:
-        from .paper_trader import DEFAULT_DATA_DIR, PaperTrader
         state_dir = Path(market["state_dir"]) if market["state_dir"] else None
+        marker_dir = _ledger_dir(state_dir)
 
         # Optional live broker. Off by default — must be explicitly enabled in config.
         live_broker = None
         broker_cfg = config.get("broker", {})
         if broker_cfg.get("enabled", False):
-            live_broker = _init_live_broker(
-                broker_cfg, monitor, state_dir or DEFAULT_DATA_DIR
-            )
+            live_broker = _init_live_broker(broker_cfg, monitor, marker_dir)
 
-        monitor.paper_trader = PaperTrader(
-            config["backtest"], state_dir=state_dir, live_broker=live_broker,
-            notify=(monitor._notify if live_broker is not None else None),
-            order_gate=(monitor._order_block_reason if live_broker is not None else None),
+        monitor.paper_trader = _open_ledger(
+            config["backtest"], monitor, state_dir, live_broker, marker_dir
         )
         monitor.line.paper_mode = True if live_broker is None else False
         summary = monitor.paper_trader.get_summary()
@@ -343,6 +339,26 @@ BROKER_INIT_EXIT_CODE = 2
 BROKER_ALERT_COOLDOWN_S = 6 * 3600
 BROKER_INIT_MARKER = "broker_init_failed.json"
 BROKER_READONLY_MARKER = "broker_readonly.json"
+# When the marker cannot be written (read-only or full filesystem) nothing
+# remembers that the alert went out, and the restart loop would send it again
+# every minute, on both channels, until the LINE quota is gone. A monitor
+# that is about to exit waits this long first, which slows the loop instead.
+BROKER_ALERT_UNRECORDED_PAUSE_S = 30 * 60
+# Same for a ledger that cannot be loaded (state.json and its previous copy
+# both unusable): same exit status, same rate limit.
+LEDGER_EXIT_CODE = BROKER_INIT_EXIT_CODE
+LEDGER_MARKER = "ledger_unusable.json"
+
+
+def _ledger_dir(state_dir) -> Path:
+    """The directory PaperTrader keeps the ledger in for this `state_dir`
+    (relative paths are relative to the project root, not to the cwd)."""
+    from .paper_trader import DEFAULT_DATA_DIR, PROJECT_ROOT
+
+    if not state_dir:
+        return DEFAULT_DATA_DIR
+    path = Path(state_dir)
+    return path if path.is_absolute() else PROJECT_ROOT / path
 
 
 def _broker_alert_due(marker: Path, now: float) -> bool:
@@ -358,15 +374,20 @@ def _broker_alert_due(marker: Path, now: float) -> bool:
     return not (0 <= now - last < BROKER_ALERT_COOLDOWN_S)
 
 
-def _broker_alert(monitor, marker: Path, subject: str, message: str) -> None:
+def _broker_alert(monitor, marker: Path, subject: str, message: str) -> bool:
     """LINE + email, at most once per cooldown for the condition `marker`
     stands for. Never raises: the caller's next step (exit, or start) must
-    happen whether or not the alert got out."""
+    happen whether or not the alert got out.
+
+    Returns False only when an alert was delivered and could not be recorded:
+    the next start would send it again. A caller that is about to exit into a
+    restart loop should then slow that loop (_pause_if_unrecorded).
+    """
     import time
 
     now = time.time()
     if not _broker_alert_due(marker, now):
-        return
+        return True
     try:
         sent = monitor._notify(subject, message, force_email=True)
     except Exception as e:
@@ -375,7 +396,7 @@ def _broker_alert(monitor, marker: Path, subject: str, message: str) -> None:
     if not sent:
         # Only a delivered alert starts the cooldown; an undelivered one is
         # retried on the next start.
-        return
+        return True
     try:
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.write_text(json.dumps({"alerted_at": now, "subject": subject}))
@@ -384,6 +405,26 @@ def _broker_alert(monitor, marker: Path, subject: str, message: str) -> None:
             f"[red]Could not write {marker}: {e} — the alert will repeat on "
             "every restart[/red]"
         )
+        return False
+    return True
+
+
+def _pause_if_unrecorded(recorded: bool) -> None:
+    """Before exiting into the restart loop: if the alert just sent could not
+    be recorded, wait, so that the loop repeats it every
+    BROKER_ALERT_UNRECORDED_PAUSE_S and not every minute."""
+    import time
+
+    if recorded:
+        return
+    minutes = BROKER_ALERT_UNRECORDED_PAUSE_S // 60
+    console.print(
+        f"[bold red]The alert could not be recorded, so the next start will "
+        f"send it again. Waiting {minutes} min before exiting to keep the "
+        f"restart loop from repeating it every minute. After fixing the "
+        f"cause, restart the monitor by hand instead of waiting.[/bold red]"
+    )
+    time.sleep(BROKER_ALERT_UNRECORDED_PAUSE_S)
 
 
 def _clear_marker(marker: Path) -> None:
@@ -423,7 +464,7 @@ def _init_live_broker(broker_cfg: dict, monitor, marker_dir: Path):
             "broker. Ledger not touched; open positions are NOT being managed. "
             f"Exiting with status {BROKER_INIT_EXIT_CODE}.[/bold red]"
         )
-        _broker_alert(
+        recorded = _broker_alert(
             monitor, init_marker,
             f"[kabu-trader {name}] Monitor NOT started: broker init failed",
             f"🚨 Monitor NOT started [{name}]\n"
@@ -438,6 +479,7 @@ def _init_live_broker(broker_cfg: dict, monitor, marker_dir: Path):
             f"Next reminder in {BROKER_ALERT_COOLDOWN_S // 3600}h if it is "
             f"still failing.",
         )
+        _pause_if_unrecorded(recorded)
         sys.exit(BROKER_INIT_EXIT_CODE)
 
     _clear_marker(init_marker)
@@ -473,6 +515,53 @@ def _init_live_broker(broker_cfg: dict, monitor, marker_dir: Path):
             f"orders will be submitted[/bold red]"
         )
     return broker
+
+
+def _open_ledger(backtest_cfg: dict, monitor, state_dir, live_broker,
+                 marker_dir: Path):
+    """Open the ledger for `monitor`, or stop the process.
+
+    PaperTrader raises LedgerError when state.json and its previous copy are
+    both unusable, rather than start empty over an existing ledger. Left to
+    itself that is a traceback and, under a restart policy, a restart about
+    once a minute: nothing manages the open positions and nobody is told.
+    So alert (rate-limited like the broker start-up alerts) and exit non-zero.
+    """
+    from .paper_trader import LedgerError, PaperTrader
+
+    marker = Path(marker_dir) / LEDGER_MARKER
+    name = monitor.market_name
+    try:
+        trader = PaperTrader(
+            backtest_cfg, state_dir=state_dir, live_broker=live_broker,
+            notify=(monitor._notify if live_broker is not None else None),
+            order_gate=(monitor._order_block_reason if live_broker is not None else None),
+        )
+    except LedgerError as e:
+        console.print(f"[bold red]Ledger unusable: {e}[/bold red]")
+        console.print(
+            "[bold red]Refusing to start without a ledger. The ledger files "
+            "were not touched; open positions are NOT being managed. "
+            f"Exiting with status {LEDGER_EXIT_CODE}.[/bold red]"
+        )
+        recorded = _broker_alert(
+            monitor, marker,
+            f"[kabu-trader {name}] Monitor NOT started: ledger unusable",
+            f"🚨 Monitor NOT started [{name}]\n"
+            f"\n"
+            f"The ledger could not be loaded.\n"
+            f"Reason: {e}\n"
+            f"\n"
+            f"The monitor exited without touching the ledger files. Open "
+            f"positions are NOT being managed (no stop-loss, no exits) until "
+            f"a usable state.json is in place; the next restart picks it up.\n"
+            f"Next reminder in {BROKER_ALERT_COOLDOWN_S // 3600}h if it is "
+            f"still failing.",
+        )
+        _pause_if_unrecorded(recorded)
+        sys.exit(LEDGER_EXIT_CODE)
+    _clear_marker(marker)
+    return trader
 
 
 def cmd_reconcile(args):

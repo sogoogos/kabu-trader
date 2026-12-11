@@ -542,6 +542,12 @@ class Monitor:
             # run lasting days would have nothing reminding of it.
             msg += ("\n⚠️ READ-ONLY: no orders are sent; open positions are "
                     "not protected")
+        if self.paper_trader.orders_on_hold:
+            # Same reason: the hold is announced at start and once per held-
+            # back exit, and it lasts until someone confirms the ledger.
+            msg += ("\n⚠️ ON HOLD: the ledger was loaded from its previous "
+                    "copy; no orders are sent until a checked state.json is "
+                    "in place and the monitor is restarted")
         subject = f"[kabu-trader {self.market_name}] Daily summary {today}"
         if self._notify(subject, msg):
             self._last_summary_date = today

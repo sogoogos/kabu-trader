@@ -29,7 +29,7 @@ from zoneinfo import ZoneInfo
 from kabu_trader import cli
 from kabu_trader.brokers import ibkr, ibkr_webapi
 from kabu_trader.monitor import Monitor
-from kabu_trader.paper_trader import PaperTrader, Position
+from kabu_trader.paper_trader import LedgerError, PaperTrader, Position
 
 LEDGER = {
     "initial_capital": 1000000, "cash": 700000,
@@ -44,6 +44,29 @@ BACKTEST = {"initial_capital": 1000000, "commission_rate": 0.00088,
             "commission_min": 88, "position_size_pct": 0.1, "max_positions": 3,
             "shares_per_lot": 100, "stop_loss_pct": 0.05,
             "take_profit_pct": 0.15}
+
+
+_real_sleep = time.sleep
+_sleep_guard = None
+
+
+def _no_long_sleep(seconds):
+    """A start-up failure whose alert cannot be recorded waits 30 minutes
+    before exiting. A test that reaches that wait without patching time.sleep
+    must fail at once, not hang."""
+    if seconds >= 60:
+        raise AssertionError(f"unexpected {seconds}s sleep in a test")
+    _real_sleep(seconds)
+
+
+def setUpModule():
+    global _sleep_guard
+    _sleep_guard = mock.patch("time.sleep", _no_long_sleep)
+    _sleep_guard.start()
+
+
+def tearDownModule():
+    _sleep_guard.stop()
 
 
 class FakeMonitor:
@@ -162,11 +185,15 @@ class InitLiveBrokerTests(unittest.TestCase):
         m = FakeMonitor()
         blocked = self.dir / "a-file"
         blocked.write_text("x")     # marker "directory" is a file
-        with self.assertRaises(SystemExit) as cm:
-            cli._init_live_broker(
-                {"enabled": True, "type": "no-such-broker"}, m, blocked)
+        with mock.patch("time.sleep") as sleep:
+            with self.assertRaises(SystemExit) as cm:
+                cli._init_live_broker(
+                    {"enabled": True, "type": "no-such-broker"}, m, blocked)
         self.assertEqual(cm.exception.code, cli.BROKER_INIT_EXIT_CODE)
         self.assertEqual(len(m.alerts), 1)
+        # The alert could not be recorded: the exit waits, so that the restart
+        # loop does not send it again every minute.
+        sleep.assert_called_once_with(cli.BROKER_ALERT_UNRECORDED_PAUSE_S)
 
     def test_successful_build_returns_broker_and_clears_the_marker(self):
         m = FakeMonitor()
@@ -238,7 +265,7 @@ class InitLiveBrokerTests(unittest.TestCase):
             self.assertFalse((self.dir / cli.BROKER_READONLY_MARKER).exists())
 
 
-class CmdMonitorTests(unittest.TestCase):
+class _CmdMonitorCase(unittest.TestCase):
     """cmd_monitor end to end on a temporary ledger."""
 
     def setUp(self):
@@ -270,6 +297,8 @@ class CmdMonitorTests(unittest.TestCase):
             self.addCleanup(p.stop)
         cli.cmd_monitor(args)
 
+
+class CmdMonitorTests(_CmdMonitorCase):
     def test_failed_build_never_opens_the_ledger_or_starts_the_loop(self):
         before = self.ledger.read_bytes()
         with self.assertRaises(SystemExit) as cm:
@@ -299,6 +328,176 @@ class CmdMonitorTests(unittest.TestCase):
         self.assertIs(trader.live_broker, broker)
         self.assertEqual(self.monitor.started, ["once"])
         self.assertEqual(self.monitor.alerts, [])
+
+    def test_alerts_and_the_session_gate_are_wired_only_with_a_broker(self):
+        # With a broker: order failures alert through the monitor, and every
+        # order asks the monitor's session gate first.
+        self._run({"enabled": True, "paper": False, "type": "webapi"},
+                  build=mock.Mock(return_value=object()))
+        trader = self.monitor.paper_trader
+        self.assertEqual(trader._notify_cb, self.monitor._notify)
+        self.assertEqual(trader._order_gate, self.monitor._order_block_reason)
+
+    def test_a_plain_paper_ledger_gets_neither_alerts_nor_a_session_gate(self):
+        self._run({"enabled": False})
+        trader = self.monitor.paper_trader
+        self.assertIsNone(trader._notify_cb)
+        self.assertIsNone(trader._order_gate)
+
+
+class LedgerUnusableTests(_CmdMonitorCase):
+    """state.json and its previous copy both unusable: alert and exit 2.
+
+    PaperTrader raises LedgerError for this. Before, that was a traceback and
+    a restart about once a minute with nobody told.
+    """
+
+    LIVE = {"enabled": True, "paper": False, "type": "webapi"}
+    PAPER = {"enabled": False}
+
+    def _damage(self, previous=None):
+        self.ledger.write_bytes(b'{"cash": 12')
+        if previous is not None:
+            (self.dir / "state.json.prev").write_bytes(previous)
+
+    def _start(self, broker_cfg):
+        build = mock.Mock(return_value=_CountingBroker(readonly=False))
+        try:
+            self._run(broker_cfg, build=build)
+        except SystemExit as e:
+            return e.code
+        return 0
+
+    def test_both_copies_unusable_alerts_and_exits_before_the_loop(self):
+        for label, cfg in (("live", self.LIVE), ("paper", self.PAPER)):
+            with self.subTest(label):
+                self.setUp()
+                self._damage(previous=b"not json")
+                before = {p.name: p.read_bytes() for p in self.dir.iterdir()}
+                self.assertEqual(self._start(cfg), cli.LEDGER_EXIT_CODE)
+                self.assertIsNone(self.monitor.paper_trader)
+                self.assertEqual(self.monitor.started, [])
+                (subject, message, force_email), = self.monitor.alerts
+                self.assertIn("Monitor NOT started: ledger unusable", subject)
+                self.assertIn("state.json", message)
+                self.assertIn("NOT being managed", message)
+                self.assertTrue(force_email)
+                after = {p.name: p.read_bytes() for p in self.dir.iterdir()}
+                marker = after.pop(cli.LEDGER_MARKER)
+                self.assertEqual(after, before)             # ledger files untouched
+                self.assertIn("alerted_at", json.loads(marker))
+
+    def test_no_previous_copy_at_all_is_the_same(self):
+        self._damage()
+        self.assertEqual(self._start(self.LIVE), cli.LEDGER_EXIT_CODE)
+        self.assertEqual(len(self.monitor.alerts), 1)
+        self.assertEqual(self.monitor.started, [])
+
+    def test_a_restart_loop_alerts_once_per_cooldown(self):
+        self._damage(previous=b"not json")
+        for _ in range(5):
+            self.assertEqual(self._start(self.LIVE), cli.LEDGER_EXIT_CODE)
+        self.assertEqual(len(self.monitor.alerts), 1)
+        later = time.time() + cli.BROKER_ALERT_COOLDOWN_S + 1
+        with mock.patch("time.time", return_value=later):
+            self.assertEqual(self._start(self.LIVE), cli.LEDGER_EXIT_CODE)
+            self.assertEqual(self._start(self.LIVE), cli.LEDGER_EXIT_CODE)
+        self.assertEqual(len(self.monitor.alerts), 2)
+
+    def test_an_undelivered_alert_is_tried_again_on_the_next_start(self):
+        self._damage(previous=b"not json")
+        self.monitor.notify_result = False
+        self.assertEqual(self._start(self.LIVE), cli.LEDGER_EXIT_CODE)
+        self.assertFalse((self.dir / cli.LEDGER_MARKER).exists())
+        self.monitor.notify_result = RuntimeError("LINE down")
+        self.assertEqual(self._start(self.LIVE), cli.LEDGER_EXIT_CODE)   # still exits
+        self.monitor.notify_result = True
+        self.assertEqual(self._start(self.LIVE), cli.LEDGER_EXIT_CODE)
+        self.assertEqual(len(self.monitor.alerts), 3)
+        self.assertTrue((self.dir / cli.LEDGER_MARKER).exists())
+
+    def test_a_ledger_that_loads_clears_the_marker_and_alerts_nothing(self):
+        self._damage(previous=b"not json")
+        self.assertEqual(self._start(self.LIVE), cli.LEDGER_EXIT_CODE)
+        self.assertTrue((self.dir / cli.LEDGER_MARKER).exists())
+        self.ledger.write_text(json.dumps(LEDGER))        # the operator restores it
+        self.monitor.alerts.clear()
+        self.assertEqual(self._start(self.LIVE), 0)
+        self.assertEqual(self.monitor.started, ["once"])
+        self.assertEqual(self.monitor.alerts, [])
+        self.assertFalse((self.dir / cli.LEDGER_MARKER).exists())
+        self.assertFalse(self.monitor.paper_trader.orders_on_hold)
+        # ... so the next failure alerts at once, not after the cooldown
+        self._damage(previous=b"not json")
+        self.assertEqual(self._start(self.LIVE), cli.LEDGER_EXIT_CODE)
+        self.assertEqual(len(self.monitor.alerts), 1)
+
+    def test_a_usable_previous_copy_starts_on_hold_instead_of_exiting(self):
+        # Neighbour case: only state.json is damaged. The monitor starts, on
+        # hold, and that alert comes from the ledger itself.
+        self._damage(previous=json.dumps(LEDGER).encode())
+        self.assertEqual(self._start(self.LIVE), 0)
+        self.assertEqual(self.monitor.started, ["once"])
+        self.assertTrue(self.monitor.paper_trader.orders_on_hold)
+        (subject, message, force_email), = self.monitor.alerts
+        self.assertIn("previous copy", subject)
+        self.assertIn("NO ORDERS ARE SENT", message)
+        self.assertFalse((self.dir / cli.LEDGER_MARKER).exists())
+
+    def _unwritable_markers(self):
+        """Marker files cannot be written, as on a read-only or full disk."""
+        real = Path.write_text
+
+        def write_text(path, *a, **kw):
+            if path.name in (cli.LEDGER_MARKER, cli.BROKER_INIT_MARKER):
+                raise OSError(30, "Read-only file system")
+            return real(path, *a, **kw)
+
+        return mock.patch.object(Path, "write_text", write_text)
+
+    def test_an_alert_that_cannot_be_recorded_slows_the_restart_loop(self):
+        self._damage(previous=b"not json")
+        with self._unwritable_markers(), mock.patch("time.sleep") as sleep:
+            for _ in range(3):
+                self.assertEqual(self._start(self.LIVE), cli.LEDGER_EXIT_CODE)
+        self.assertEqual(len(self.monitor.alerts), 3)       # nothing remembers them
+        self.assertEqual([c.args for c in sleep.call_args_list],
+                         [(cli.BROKER_ALERT_UNRECORDED_PAUSE_S,)] * 3)
+        self.assertFalse((self.dir / cli.LEDGER_MARKER).exists())
+        self.assertGreaterEqual(cli.BROKER_ALERT_UNRECORDED_PAUSE_S, 30 * 60)
+
+    def test_a_recorded_or_undelivered_alert_exits_at_once(self):
+        self._damage(previous=b"not json")
+        with mock.patch("time.sleep") as sleep:
+            self.assertEqual(self._start(self.LIVE), cli.LEDGER_EXIT_CODE)   # recorded
+            self.assertEqual(self._start(self.LIVE), cli.LEDGER_EXIT_CODE)   # not due
+            (self.dir / cli.LEDGER_MARKER).unlink()
+            self.monitor.notify_result = False                               # undelivered
+            with self._unwritable_markers():
+                self.assertEqual(self._start(self.LIVE), cli.LEDGER_EXIT_CODE)
+        sleep.assert_not_called()
+
+    def test_a_failed_broker_build_slows_the_loop_the_same_way(self):
+        with self._unwritable_markers(), mock.patch("time.sleep") as sleep:
+            with self.assertRaises(SystemExit) as cm:
+                self._run({"enabled": True, "paper": False, "type": "no-such-broker"})
+        self.assertEqual(cm.exception.code, cli.BROKER_INIT_EXIT_CODE)
+        self.assertEqual(len(self.monitor.alerts), 1)
+        sleep.assert_called_once_with(cli.BROKER_ALERT_UNRECORDED_PAUSE_S)
+
+    def test_other_errors_while_opening_the_ledger_are_not_swallowed(self):
+        with mock.patch.object(PaperTrader, "_load", side_effect=RuntimeError("bug")):
+            with self.assertRaises(RuntimeError):
+                self._start(self.LIVE)
+        self.assertEqual(self.monitor.alerts, [])
+
+    def test_the_marker_sits_next_to_the_ledger_for_a_relative_state_dir(self):
+        from kabu_trader.paper_trader import DEFAULT_DATA_DIR, PROJECT_ROOT
+        self.assertEqual(cli._ledger_dir(None), DEFAULT_DATA_DIR)
+        self.assertEqual(cli._ledger_dir(Path("paper_trading_x")),
+                         PROJECT_ROOT / "paper_trading_x")
+        self.assertEqual(cli._ledger_dir(self.dir), self.dir)
+        self.assertTrue(issubclass(LedgerError, RuntimeError))
 
 
 class _CountingBroker:
@@ -392,9 +591,12 @@ class ReadonlyLedgerTests(unittest.TestCase):
 class DailySummaryTests(unittest.TestCase):
     """The start-up notice is sent once; the daily summary keeps saying it."""
 
-    def _summary(self, readonly):
+    def _summary(self, readonly, on_hold=False):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
+        if on_hold:      # state.json damaged, a usable previous copy next to it
+            (Path(tmp.name) / "state.json").write_bytes(b"{")
+            (Path(tmp.name) / "state.json.prev").write_text(json.dumps(LEDGER))
         m = Monitor.__new__(Monitor)
         m.market_name = "JP"
         m.currency_symbol = "¥"
@@ -421,7 +623,14 @@ class DailySummaryTests(unittest.TestCase):
     def test_normal_run_has_no_such_line(self):
         msg = self._summary(False)
         self.assertNotIn("READ-ONLY", msg)
+        self.assertNotIn("ON HOLD", msg)
         self.assertIn("Daily Summary", msg)
+
+    def test_a_ledger_on_hold_is_flagged_in_every_daily_summary(self):
+        msg = self._summary(False, on_hold=True)
+        self.assertIn("ON HOLD: the ledger was loaded from its previous copy", msg)
+        self.assertNotIn("READ-ONLY", msg)
+
 
 
 class _FakeResult:
