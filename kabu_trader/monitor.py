@@ -537,6 +537,11 @@ class Monitor:
             f"🏆 Overall: {summary['total_closed_trades']} closed trades, "
             f"{summary['win_rate']:.0f}% win rate"
         )
+        if self.paper_trader.broker_readonly:
+            # The start-up notice is sent once; without this line a read-only
+            # run lasting days would have nothing reminding of it.
+            msg += ("\n⚠️ READ-ONLY: no orders are sent; open positions are "
+                    "not protected")
         subject = f"[kabu-trader {self.market_name}] Daily summary {today}"
         if self._notify(subject, msg):
             self._last_summary_date = today

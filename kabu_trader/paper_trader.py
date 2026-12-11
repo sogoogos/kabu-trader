@@ -274,8 +274,25 @@ class PaperTrader:
         except Exception as e:
             print(f"Order-failure alert could not be sent: {e}")
 
+    @property
+    def broker_readonly(self) -> bool:
+        """True when the live broker is configured read-only.
+
+        `is True` so that a mock's attribute, or a broker without the flag,
+        does not count.
+        """
+        return getattr(self.live_broker, "readonly", False) is True
+
     def _order_blocked(self, side: str, ticker: str) -> bool:
-        """True (and log why) if the order gate says not to send now."""
+        """True (and log why) if the order must not be sent now."""
+        # A read-only broker is a configured state, not a failure. Skip here
+        # with a log line: sending the order into the adapter's refusal would
+        # raise an order-failure alert on every attempt, and a due stop is
+        # retried on every fast-stop tick. The monitor announces read-only
+        # mode once at start.
+        if self.broker_readonly:
+            print(f"Live {side} {ticker} not sent: broker.readonly is true")
+            return True
         if self._order_gate is None:
             return False
         try:
@@ -1287,6 +1304,13 @@ class PaperTrader:
         """
         label = f"Live BUY order {order.get('order_id') or '(no id)'} for {ticker}"
         if not order.get("cancel_requested_at"):
+            if self.broker_readonly:
+                # Configured state, not a cancel failure: no alert, and
+                # cancel_alerted stays unset, so a real failure after
+                # read-only is lifted still alerts.
+                print(f"{reason} for {ticker}: {label} not cancelled: "
+                      f"broker.readonly is true")
+                return False
             if not order.get("order_id"):
                 self._adopt_order_id(ticker, order)
             try:

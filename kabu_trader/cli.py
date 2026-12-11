@@ -168,31 +168,16 @@ def cmd_monitor(args):
 
     # Enable paper trading
     if args.paper:
-        from .paper_trader import PaperTrader
+        from .paper_trader import DEFAULT_DATA_DIR, PaperTrader
         state_dir = Path(market["state_dir"]) if market["state_dir"] else None
 
         # Optional live broker. Off by default — must be explicitly enabled in config.
         live_broker = None
         broker_cfg = config.get("broker", {})
         if broker_cfg.get("enabled", False):
-            try:
-                live_broker = _build_live_broker(
-                    broker_cfg,
-                    client_id=broker_cfg.get("client_id", 1),
-                    readonly=broker_cfg.get("readonly", False),
-                )
-                mode = "PAPER" if broker_cfg.get("paper", True) else "LIVE"
-                btype = broker_cfg.get("type", "ibkr").lower()
-                dest = (
-                    "Web API (OAuth)" if btype in _WEBAPI_TYPES
-                    else f"{broker_cfg.get('host','127.0.0.1')}:{broker_cfg.get('port',4002)}"
-                )
-                console.print(
-                    f"[bold red]IBKR live broker ENABLED ({mode}) via {dest} — "
-                    f"orders will be submitted[/bold red]"
-                )
-            except Exception as e:
-                console.print(f"[red]Failed to init broker: {e}[/red]")
+            live_broker = _init_live_broker(
+                broker_cfg, monitor, state_dir or DEFAULT_DATA_DIR
+            )
 
         monitor.paper_trader = PaperTrader(
             config["backtest"], state_dir=state_dir, live_broker=live_broker,
@@ -345,6 +330,149 @@ def _build_live_broker(broker_cfg, *, client_id, readonly):
             readonly=readonly,
         )
     raise ValueError(f"Unknown broker.type: {broker_type}")
+
+
+# Exit status of `monitor` when broker.enabled is true but no adapter could be
+# built. Non-zero so the supervisor (docker restart policy, deploy checks)
+# sees a failed start instead of a healthy-looking process.
+BROKER_INIT_EXIT_CODE = 2
+# Start-up alerts are rate-limited across restarts with marker files next to
+# the ledger: after the non-zero exit the restart policy brings the monitor
+# straight back (about once a minute), and LINE's free tier is 200 messages a
+# month.
+BROKER_ALERT_COOLDOWN_S = 6 * 3600
+BROKER_INIT_MARKER = "broker_init_failed.json"
+BROKER_READONLY_MARKER = "broker_readonly.json"
+
+
+def _broker_alert_due(marker: Path, now: float) -> bool:
+    """True unless an alert for this condition went out within the cooldown.
+
+    A missing or unreadable marker, or one dated in the future, counts as due:
+    a repeated alert is cheaper than a silent dead monitor.
+    """
+    try:
+        last = float(json.loads(marker.read_text())["alerted_at"])
+    except Exception:
+        return True
+    return not (0 <= now - last < BROKER_ALERT_COOLDOWN_S)
+
+
+def _broker_alert(monitor, marker: Path, subject: str, message: str) -> None:
+    """LINE + email, at most once per cooldown for the condition `marker`
+    stands for. Never raises: the caller's next step (exit, or start) must
+    happen whether or not the alert got out."""
+    import time
+
+    now = time.time()
+    if not _broker_alert_due(marker, now):
+        return
+    try:
+        sent = monitor._notify(subject, message, force_email=True)
+    except Exception as e:
+        sent = False
+        console.print(f"[red]Alert failed: {e}[/red]")
+    if not sent:
+        # Only a delivered alert starts the cooldown; an undelivered one is
+        # retried on the next start.
+        return
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(json.dumps({"alerted_at": now, "subject": subject}))
+    except OSError as e:
+        console.print(
+            f"[red]Could not write {marker}: {e} — the alert will repeat on "
+            "every restart[/red]"
+        )
+
+
+def _clear_marker(marker: Path) -> None:
+    """The condition is over: the next occurrence alerts immediately."""
+    try:
+        marker.unlink()
+    except OSError:
+        pass
+
+
+def _init_live_broker(broker_cfg: dict, monitor, marker_dir: Path):
+    """Build the broker adapter for `monitor`, or stop the process.
+
+    Called only when broker.enabled is true. If the adapter cannot be built
+    (ibind missing after an image rebuild, unknown broker.type, ...) the
+    monitor must not start: with no broker object PaperTrader runs as a pure
+    simulator, and pointed at the live ledger it would book BUYs and SELLs
+    that never reach the broker (issue #40). So alert and exit non-zero, before
+    the ledger is opened.
+    """
+    marker_dir = Path(marker_dir)
+    init_marker = marker_dir / BROKER_INIT_MARKER
+    readonly_marker = marker_dir / BROKER_READONLY_MARKER
+    readonly = bool(broker_cfg.get("readonly", False))
+    name = monitor.market_name
+    try:
+        broker = _build_live_broker(
+            broker_cfg,
+            client_id=broker_cfg.get("client_id", 1),
+            readonly=readonly,
+        )
+    except Exception as e:
+        reason = f"{type(e).__name__}: {e}"
+        console.print(f"[bold red]Failed to init broker: {reason}[/bold red]")
+        console.print(
+            "[bold red]broker.enabled is true — refusing to start without a "
+            "broker. Ledger not touched; open positions are NOT being managed. "
+            f"Exiting with status {BROKER_INIT_EXIT_CODE}.[/bold red]"
+        )
+        _broker_alert(
+            monitor, init_marker,
+            f"[kabu-trader {name}] Monitor NOT started: broker init failed",
+            f"🚨 Monitor NOT started [{name}]\n"
+            f"\n"
+            f"broker.enabled is true but the broker adapter could not be "
+            f"built.\n"
+            f"Reason: {reason}\n"
+            f"\n"
+            f"The monitor exited without touching the ledger. Open positions "
+            f"are NOT being managed (no stop-loss, no exits) until this is "
+            f"fixed.\n"
+            f"Next reminder in {BROKER_ALERT_COOLDOWN_S // 3600}h if it is "
+            f"still failing.",
+        )
+        sys.exit(BROKER_INIT_EXIT_CODE)
+
+    _clear_marker(init_marker)
+
+    mode = "PAPER" if broker_cfg.get("paper", True) else "LIVE"
+    btype = broker_cfg.get("type", "ibkr").lower()
+    dest = (
+        "Web API (OAuth)" if btype in _WEBAPI_TYPES
+        else f"{broker_cfg.get('host','127.0.0.1')}:{broker_cfg.get('port',4002)}"
+    )
+    if readonly:
+        console.print(
+            f"[bold red]IBKR live broker ENABLED ({mode}) via {dest} — "
+            f"READ-ONLY: no orders will be sent[/bold red]"
+        )
+        # Said once here instead of once per skipped order (PaperTrader skips
+        # them with a log line): a stop that is due is retried every tick.
+        _broker_alert(
+            monitor, readonly_marker,
+            f"[kabu-trader {name}] Monitor started READ-ONLY: no orders",
+            f"⚠️ Monitor started READ-ONLY [{name}]\n"
+            f"\n"
+            f"broker.readonly is true: no BUY, SELL or cancel is sent to the "
+            f"broker and nothing is booked. Open positions are NOT protected "
+            f"(no stop-loss, no exits) while this is set.\n"
+            f"\n"
+            f"To trade, set broker.readonly to false and restart.",
+        )
+    else:
+        _clear_marker(readonly_marker)
+        console.print(
+            f"[bold red]IBKR live broker ENABLED ({mode}) via {dest} — "
+            f"orders will be submitted[/bold red]"
+        )
+    return broker
 
 
 def cmd_reconcile(args):

@@ -316,6 +316,18 @@ class IBKRWebAPIBroker:
         """
         return {"": True}
 
+    def _refuse_if_readonly(self, what: str) -> None:
+        """Raise before anything is sent when the adapter is read-only.
+
+        OAuth has no read-only session, so `readonly` is enforced here: the
+        flag used to be stored and never read, and a "read-only" adapter
+        placed real orders (issue #40).
+        """
+        if self.readonly:
+            raise PermissionError(
+                f"broker.readonly is true: {what} not sent to IBKR"
+            )
+
     def place_order(
         self, ticker: str, side: str, shares: int,
         order_type: str = "MKT", limit_price: Optional[float] = None,
@@ -326,6 +338,7 @@ class IBKRWebAPIBroker:
             {order_id, perm_id, status, ticker, side, shares,
              filled_shares, avg_fill_price}
         """
+        self._refuse_if_readonly(f"{side} {shares} {ticker}")
         from ibind import OrderRequest
         client = self._ensure()
         # The brokerage session may have de-established since connect(); re-init
@@ -431,6 +444,7 @@ class IBKRWebAPIBroker:
         }
 
     def cancel_order(self, order_id) -> bool:
+        self._refuse_if_readonly(f"cancel of order {order_id}")
         client = self._ensure()
         with self._lock:
             res = client.cancel_order(str(order_id), account_id=self.account_id)

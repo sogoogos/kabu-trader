@@ -97,6 +97,7 @@ class FillParseTests(unittest.TestCase):
     def _broker(self, place_reply, status_replies):
         b = ibkr_webapi.IBKRWebAPIBroker.__new__(ibkr_webapi.IBKRWebAPIBroker)
         b.account_id = "U0"
+        b.readonly = False
         b._lock = mock.MagicMock()
         client = mock.MagicMock()
         client.place_order.return_value = _FakeResult([place_reply])

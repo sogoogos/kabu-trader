@@ -449,6 +449,12 @@ The `IBKRBroker` adapter (`kabu_trader/brokers/ibkr.py`) lets the trader submit 
 
 For the Stage 3 transition (funding, permissions, sizing, smoke test, rollback), see [docs/GO_LIVE.md](docs/GO_LIVE.md).
 
+What the flags guarantee, for both adapters:
+
+- **`enabled: true` never degrades to paper.** If the adapter cannot be built (missing `ibind` / `ib_insync` after an image rebuild, unknown `broker.type`), `monitor` sends a LINE + email alert and exits with status 2 before it opens the ledger. It does not continue as a simulator on that ledger. Under a restart policy the container keeps restarting; the alert repeats at most every 6 hours (marker file `broker_init_failed.json` in the state directory, removed on the next successful start).
+- **`readonly: true` sends no orders.** The ledger skips every BUY and SELL with a log line (`not sent: broker.readonly is true`) and books nothing, so stops do not fire in this mode. `monitor` says so once at start by LINE + email (at most every 6 hours across restarts, marker `broker_readonly.json`) and in every daily summary, not once per skipped order. A working BUY left from an earlier run is not cancelled either. The adapters also refuse `place_order` / `cancel_order` themselves, as a last line of defence for any other caller.
+- **`paper` is not verified against the account.** With the Web API adapter it only sets the banner and report label: orders go to whichever account the OAuth token controls. Check the account with `python -m kabu_trader.cli broker` before trusting it.
+
 ### 1. Open accounts and install IB Gateway
 
 1. Open an IBKR Japan account (covers both JP/TSE and US markets via one API)
