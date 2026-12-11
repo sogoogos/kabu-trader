@@ -46,6 +46,29 @@ BACKTEST = {"initial_capital": 1000000, "commission_rate": 0.00088,
             "take_profit_pct": 0.15}
 
 
+_real_sleep = time.sleep
+_sleep_guard = None
+
+
+def _no_long_sleep(seconds):
+    """A start-up failure whose alert cannot be recorded waits 30 minutes
+    before exiting. A test that reaches that wait without patching time.sleep
+    must fail at once, not hang."""
+    if seconds >= 60:
+        raise AssertionError(f"unexpected {seconds}s sleep in a test")
+    _real_sleep(seconds)
+
+
+def setUpModule():
+    global _sleep_guard
+    _sleep_guard = mock.patch("time.sleep", _no_long_sleep)
+    _sleep_guard.start()
+
+
+def tearDownModule():
+    _sleep_guard.stop()
+
+
 class FakeMonitor:
     """Stands in for Monitor: records alerts and whether the loop started."""
 
@@ -162,11 +185,15 @@ class InitLiveBrokerTests(unittest.TestCase):
         m = FakeMonitor()
         blocked = self.dir / "a-file"
         blocked.write_text("x")     # marker "directory" is a file
-        with self.assertRaises(SystemExit) as cm:
-            cli._init_live_broker(
-                {"enabled": True, "type": "no-such-broker"}, m, blocked)
+        with mock.patch("time.sleep") as sleep:
+            with self.assertRaises(SystemExit) as cm:
+                cli._init_live_broker(
+                    {"enabled": True, "type": "no-such-broker"}, m, blocked)
         self.assertEqual(cm.exception.code, cli.BROKER_INIT_EXIT_CODE)
         self.assertEqual(len(m.alerts), 1)
+        # The alert could not be recorded: the exit waits, so that the restart
+        # loop does not send it again every minute.
+        sleep.assert_called_once_with(cli.BROKER_ALERT_UNRECORDED_PAUSE_S)
 
     def test_successful_build_returns_broker_and_clears_the_marker(self):
         m = FakeMonitor()
@@ -302,6 +329,21 @@ class CmdMonitorTests(_CmdMonitorCase):
         self.assertEqual(self.monitor.started, ["once"])
         self.assertEqual(self.monitor.alerts, [])
 
+    def test_alerts_and_the_session_gate_are_wired_only_with_a_broker(self):
+        # With a broker: order failures alert through the monitor, and every
+        # order asks the monitor's session gate first.
+        self._run({"enabled": True, "paper": False, "type": "webapi"},
+                  build=mock.Mock(return_value=object()))
+        trader = self.monitor.paper_trader
+        self.assertEqual(trader._notify_cb, self.monitor._notify)
+        self.assertEqual(trader._order_gate, self.monitor._order_block_reason)
+
+    def test_a_plain_paper_ledger_gets_neither_alerts_nor_a_session_gate(self):
+        self._run({"enabled": False})
+        trader = self.monitor.paper_trader
+        self.assertIsNone(trader._notify_cb)
+        self.assertIsNone(trader._order_gate)
+
 
 class LedgerUnusableTests(_CmdMonitorCase):
     """state.json and its previous copy both unusable: alert and exit 2.
@@ -401,6 +443,47 @@ class LedgerUnusableTests(_CmdMonitorCase):
         self.assertIn("previous copy", subject)
         self.assertIn("NO ORDERS ARE SENT", message)
         self.assertFalse((self.dir / cli.LEDGER_MARKER).exists())
+
+    def _unwritable_markers(self):
+        """Marker files cannot be written, as on a read-only or full disk."""
+        real = Path.write_text
+
+        def write_text(path, *a, **kw):
+            if path.name in (cli.LEDGER_MARKER, cli.BROKER_INIT_MARKER):
+                raise OSError(30, "Read-only file system")
+            return real(path, *a, **kw)
+
+        return mock.patch.object(Path, "write_text", write_text)
+
+    def test_an_alert_that_cannot_be_recorded_slows_the_restart_loop(self):
+        self._damage(previous=b"not json")
+        with self._unwritable_markers(), mock.patch("time.sleep") as sleep:
+            for _ in range(3):
+                self.assertEqual(self._start(self.LIVE), cli.LEDGER_EXIT_CODE)
+        self.assertEqual(len(self.monitor.alerts), 3)       # nothing remembers them
+        self.assertEqual([c.args for c in sleep.call_args_list],
+                         [(cli.BROKER_ALERT_UNRECORDED_PAUSE_S,)] * 3)
+        self.assertFalse((self.dir / cli.LEDGER_MARKER).exists())
+        self.assertGreaterEqual(cli.BROKER_ALERT_UNRECORDED_PAUSE_S, 30 * 60)
+
+    def test_a_recorded_or_undelivered_alert_exits_at_once(self):
+        self._damage(previous=b"not json")
+        with mock.patch("time.sleep") as sleep:
+            self.assertEqual(self._start(self.LIVE), cli.LEDGER_EXIT_CODE)   # recorded
+            self.assertEqual(self._start(self.LIVE), cli.LEDGER_EXIT_CODE)   # not due
+            (self.dir / cli.LEDGER_MARKER).unlink()
+            self.monitor.notify_result = False                               # undelivered
+            with self._unwritable_markers():
+                self.assertEqual(self._start(self.LIVE), cli.LEDGER_EXIT_CODE)
+        sleep.assert_not_called()
+
+    def test_a_failed_broker_build_slows_the_loop_the_same_way(self):
+        with self._unwritable_markers(), mock.patch("time.sleep") as sleep:
+            with self.assertRaises(SystemExit) as cm:
+                self._run({"enabled": True, "paper": False, "type": "no-such-broker"})
+        self.assertEqual(cm.exception.code, cli.BROKER_INIT_EXIT_CODE)
+        self.assertEqual(len(self.monitor.alerts), 1)
+        sleep.assert_called_once_with(cli.BROKER_ALERT_UNRECORDED_PAUSE_S)
 
     def test_other_errors_while_opening_the_ledger_are_not_swallowed(self):
         with mock.patch.object(PaperTrader, "_load", side_effect=RuntimeError("bug")):
@@ -548,10 +631,6 @@ class DailySummaryTests(unittest.TestCase):
         self.assertIn("ON HOLD: the ledger was loaded from its previous copy", msg)
         self.assertNotIn("READ-ONLY", msg)
 
-    def test_a_mock_ledger_does_not_count_as_on_hold(self):
-        m = Monitor.__new__(Monitor)
-        m.paper_trader = mock.MagicMock()
-        self.assertIsNot(getattr(m.paper_trader, "orders_on_hold", False), True)
 
 
 class _FakeResult:

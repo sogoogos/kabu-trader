@@ -339,6 +339,11 @@ BROKER_INIT_EXIT_CODE = 2
 BROKER_ALERT_COOLDOWN_S = 6 * 3600
 BROKER_INIT_MARKER = "broker_init_failed.json"
 BROKER_READONLY_MARKER = "broker_readonly.json"
+# When the marker cannot be written (read-only or full filesystem) nothing
+# remembers that the alert went out, and the restart loop would send it again
+# every minute, on both channels, until the LINE quota is gone. A monitor
+# that is about to exit waits this long first, which slows the loop instead.
+BROKER_ALERT_UNRECORDED_PAUSE_S = 30 * 60
 # Same for a ledger that cannot be loaded (state.json and its previous copy
 # both unusable): same exit status, same rate limit.
 LEDGER_EXIT_CODE = BROKER_INIT_EXIT_CODE
@@ -369,15 +374,20 @@ def _broker_alert_due(marker: Path, now: float) -> bool:
     return not (0 <= now - last < BROKER_ALERT_COOLDOWN_S)
 
 
-def _broker_alert(monitor, marker: Path, subject: str, message: str) -> None:
+def _broker_alert(monitor, marker: Path, subject: str, message: str) -> bool:
     """LINE + email, at most once per cooldown for the condition `marker`
     stands for. Never raises: the caller's next step (exit, or start) must
-    happen whether or not the alert got out."""
+    happen whether or not the alert got out.
+
+    Returns False only when an alert was delivered and could not be recorded:
+    the next start would send it again. A caller that is about to exit into a
+    restart loop should then slow that loop (_pause_if_unrecorded).
+    """
     import time
 
     now = time.time()
     if not _broker_alert_due(marker, now):
-        return
+        return True
     try:
         sent = monitor._notify(subject, message, force_email=True)
     except Exception as e:
@@ -386,7 +396,7 @@ def _broker_alert(monitor, marker: Path, subject: str, message: str) -> None:
     if not sent:
         # Only a delivered alert starts the cooldown; an undelivered one is
         # retried on the next start.
-        return
+        return True
     try:
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.write_text(json.dumps({"alerted_at": now, "subject": subject}))
@@ -395,6 +405,26 @@ def _broker_alert(monitor, marker: Path, subject: str, message: str) -> None:
             f"[red]Could not write {marker}: {e} — the alert will repeat on "
             "every restart[/red]"
         )
+        return False
+    return True
+
+
+def _pause_if_unrecorded(recorded: bool) -> None:
+    """Before exiting into the restart loop: if the alert just sent could not
+    be recorded, wait, so that the loop repeats it every
+    BROKER_ALERT_UNRECORDED_PAUSE_S and not every minute."""
+    import time
+
+    if recorded:
+        return
+    minutes = BROKER_ALERT_UNRECORDED_PAUSE_S // 60
+    console.print(
+        f"[bold red]The alert could not be recorded, so the next start will "
+        f"send it again. Waiting {minutes} min before exiting to keep the "
+        f"restart loop from repeating it every minute. After fixing the "
+        f"cause, restart the monitor by hand instead of waiting.[/bold red]"
+    )
+    time.sleep(BROKER_ALERT_UNRECORDED_PAUSE_S)
 
 
 def _clear_marker(marker: Path) -> None:
@@ -434,7 +464,7 @@ def _init_live_broker(broker_cfg: dict, monitor, marker_dir: Path):
             "broker. Ledger not touched; open positions are NOT being managed. "
             f"Exiting with status {BROKER_INIT_EXIT_CODE}.[/bold red]"
         )
-        _broker_alert(
+        recorded = _broker_alert(
             monitor, init_marker,
             f"[kabu-trader {name}] Monitor NOT started: broker init failed",
             f"🚨 Monitor NOT started [{name}]\n"
@@ -449,6 +479,7 @@ def _init_live_broker(broker_cfg: dict, monitor, marker_dir: Path):
             f"Next reminder in {BROKER_ALERT_COOLDOWN_S // 3600}h if it is "
             f"still failing.",
         )
+        _pause_if_unrecorded(recorded)
         sys.exit(BROKER_INIT_EXIT_CODE)
 
     _clear_marker(init_marker)
@@ -513,7 +544,7 @@ def _open_ledger(backtest_cfg: dict, monitor, state_dir, live_broker,
             "were not touched; open positions are NOT being managed. "
             f"Exiting with status {LEDGER_EXIT_CODE}.[/bold red]"
         )
-        _broker_alert(
+        recorded = _broker_alert(
             monitor, marker,
             f"[kabu-trader {name}] Monitor NOT started: ledger unusable",
             f"🚨 Monitor NOT started [{name}]\n"
@@ -527,6 +558,7 @@ def _open_ledger(backtest_cfg: dict, monitor, state_dir, live_broker,
             f"Next reminder in {BROKER_ALERT_COOLDOWN_S // 3600}h if it is "
             f"still failing.",
         )
+        _pause_if_unrecorded(recorded)
         sys.exit(LEDGER_EXIT_CODE)
     _clear_marker(marker)
     return trader

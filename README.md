@@ -209,7 +209,12 @@ python3 -m kabu_trader.cli monitor --paper
   the previous copy is loaded with a warning; if neither is usable the
   monitor refuses to start rather than begin with an empty ledger: it sends
   a LINE + email alert (at most every 6 hours across restarts, marker file
-  `ledger_unusable.json`) and exits with status 2
+  `ledger_unusable.json`) and exits with status 2. If the marker cannot be
+  written, the monitor waits 30 minutes before exiting so that the restart
+  loop does not repeat the alert every minute; restart it by hand once the
+  cause is fixed. During that wait `docker ps` shows the container as `Up`,
+  not `Restarting`: go by the alert or by `Ledger unusable` /
+  `Failed to init broker` in the log, not by the container status
 - With a live broker, a ledger loaded from its previous copy is **on hold**:
   the copy may lack the last order, so no order is sent (stops included) and
   nothing is saved. The monitor says so by LINE + email at start and once

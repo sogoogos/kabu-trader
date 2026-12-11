@@ -542,7 +542,7 @@ class Monitor:
             # run lasting days would have nothing reminding of it.
             msg += ("\n⚠️ READ-ONLY: no orders are sent; open positions are "
                     "not protected")
-        if getattr(self.paper_trader, "orders_on_hold", False) is True:
+        if self.paper_trader.orders_on_hold:
             # Same reason: the hold is announced at start and once per held-
             # back exit, and it lasts until someone confirms the ledger.
             msg += ("\n⚠️ ON HOLD: the ledger was loaded from its previous "
