@@ -1,3 +1,12 @@
+# Container logs are capped: the json-file driver keeps everything by default,
+# and the monitor prints a table per cycle. On a small disk that ends in
+# "no space left on device", which is how a ledger write gets cut short.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "5"
+
 services:
   kabu-trader-jp:
     build: .
@@ -6,6 +15,7 @@ services:
     # Opt back in with: docker compose --profile paper up -d kabu-trader-jp
     profiles: ["paper"]
     restart: unless-stopped
+    logging: *default-logging
     network_mode: host
     command: ["-c", "/app/config/default.json", "monitor", "--paper"]
     volumes:
@@ -28,6 +38,7 @@ services:
     build: .
     container_name: kabu-trader-jp-live
     restart: unless-stopped
+    logging: *default-logging
     network_mode: host
     command: ["-c", "/app/config/live.json", "monitor", "--paper"]
     # OAuth Web API broker (config/live.json broker.type=webapi): IBIND_* creds
@@ -57,6 +68,7 @@ services:
     # Opt back in with: docker compose --profile paper up -d kabu-trader-us
     profiles: ["paper"]
     restart: unless-stopped
+    logging: *default-logging
     command: ["-c", "/app/config/us.json", "monitor", "--paper"]
     volumes:
       - ./config:/app/config

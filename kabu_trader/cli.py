@@ -543,6 +543,40 @@ def _benchmark_buy_hold(fetcher, benchmark_ticker: str, start_date: str,
         return None
 
 
+def _reset_ledger(config, trader, *, confirmed):
+    """`report --reset`: erase a paper ledger, deliberately and recoverably.
+
+    The command used to overwrite whatever ledger the config pointed at the
+    moment it ran. Now it refuses the ledger of a live account, needs --yes,
+    and keeps a copy of what it erases.
+    """
+    broker_cfg = config.get("broker", {})
+    if broker_cfg.get("enabled", False) and not broker_cfg.get("paper", True):
+        # An emptied ledger leaves the account's real positions without
+        # stops and shows the account as all cash.
+        console.print(
+            f"[bold red]Not reset: this config trades a live account "
+            f"(broker.enabled true, broker.paper false), and {trader.state_dir} "
+            f"is the only record of its positions.[/bold red]\n"
+            f"To start over on purpose, stop the monitor and move the ledger "
+            f"files away by hand."
+        )
+        sys.exit(1)
+    if not confirmed:
+        console.print(
+            f"[yellow]Not reset.[/yellow] This erases the ledger in "
+            f"{trader.state_dir} ({len(trader.positions)} open position(s), "
+            f"{len(trader.trade_log)} trade-log row(s)). "
+            f"Run it again with --reset --yes to confirm."
+        )
+        sys.exit(1)
+    copies = trader.backup_ledger("before-reset")
+    trader.reset()
+    console.print("[bold]Paper trading state reset.[/bold]")
+    for copy in copies:
+        console.print(f"Previous ledger kept as {copy}")
+
+
 def cmd_report(args):
     """Show paper trading report."""
     from .paper_trader import PaperTrader
@@ -555,8 +589,7 @@ def cmd_report(args):
     sym = market["currency_symbol"]
 
     if args.reset:
-        trader.reset()
-        console.print("[bold]Paper trading state reset.[/bold]")
+        _reset_ledger(config, trader, confirmed=args.yes)
         return
 
     # Fetch current prices for open positions
@@ -1212,7 +1245,7 @@ Examples:
   %(prog)s monitor --paper              Start monitor with paper trading
   %(prog)s monitor --paper --once      Run single cycle with paper trading
   %(prog)s report                      Show paper trading results
-  %(prog)s report --reset              Reset paper trading state
+  %(prog)s report --reset --yes        Reset paper trading state (keeps a copy)
   %(prog)s sentiment                    Analyze news sentiment via LLM
   %(prog)s sentiment -t 7203.T         Analyze specific stocks
   %(prog)s train                       Train ML model on all watchlist stocks
@@ -1260,7 +1293,10 @@ Examples:
 
     # Report
     rp = subparsers.add_parser("report", help="Show paper trading report")
-    rp.add_argument("--reset", action="store_true", help="Reset paper trading state")
+    rp.add_argument("--reset", action="store_true",
+                    help="Reset paper trading state (needs --yes; refused for a live account)")
+    rp.add_argument("--yes", action="store_true",
+                    help="Confirm --reset; a copy of the erased ledger is kept")
     rp.set_defaults(func=cmd_report)
 
     # Notify

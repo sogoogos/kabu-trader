@@ -108,21 +108,21 @@ Verify login:
 docker logs ib-gateway 2>&1 | grep 'Login has completed'
 ```
 
-### 4. Switch the trader config
+### 4. Reset local PaperTrader state
+
+Live shouldn't inherit phantom paper positions. Do this while the config still says `"paper": true`: once it points at a live account (`broker.enabled` true, `broker.paper` false) the command refuses, because that ledger is then the only record of real positions. A copy of the erased ledger is kept next to it (`state.json.before-reset-<timestamp>`).
+
+```bash
+docker compose exec kabu-trader-jp python -m kabu_trader.cli report --reset --yes
+```
+
+### 5. Switch the trader config
 
 ```bash
 python3 -c "import json; p='config/default.json'; c=json.load(open(p)); c['broker'].update({'paper':False,'port':4001,'readonly':False}); json.dump(c, open(p,'w'), indent=2, ensure_ascii=False); print(c['broker'])"
 ```
 
 You should see `"paper": false` and `"port": 4001`. **Both** are required for live.
-
-### 5. Reset local PaperTrader state
-
-Live shouldn't inherit phantom paper positions:
-
-```bash
-docker compose exec kabu-trader-jp python -m kabu_trader.cli report --reset
-```
 
 ### 6. Live smoke-test (one share, far below market, then cancel)
 
