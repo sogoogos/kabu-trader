@@ -17,6 +17,16 @@ Regression for issue #41:
 7. The broker watchdog and the Sunday reminder described the IB Gateway and
    its 2FA push while the broker is the OAuth Web API.
 
+Added after the review of the pull request:
+
+8. Reconcile compared the ledger with the broker's cached positions read
+   only. With local-only positions alerted (5), a stale or empty cached
+   read became a false "not at the broker" for every position.
+9. An exit that raised kept the exits of the positions after it from being
+   sent.
+10. A failure that came back after days kept the alert interval the last
+    incident had backed off to.
+
 No network: brokers and notifiers are fakes, LINE is a socket on localhost.
 """
 
@@ -175,6 +185,15 @@ class SellFailureAlertTests(_LedgerCase):
         self.assertIn("positions could not be read", body)
         self.assertIn("no order was sent", body)
         self.assertIn("ConnectionError: positions endpoint down", body)
+
+    def test_an_order_call_that_raised_is_not_reported_as_refused(self):
+        # A timeout does not say whether the broker took the order.
+        t = self.trader(Broker(place=TimeoutError("Reached max retries (3) for POST")))
+        self.stop_check(t, 0)
+        _, body = self.alerts()[0]
+        self.assertIn("the broker did not confirm the order "
+                      "(TimeoutError: Reached max retries (3) for POST)", body)
+        self.assertNotIn("not accepted", body)
 
     def test_first_alert_says_what_happens_next(self):
         t = self.trader(Broker(place=RuntimeError("no trading permission")))
@@ -1312,6 +1331,65 @@ class FailureReportTests(_MonitorCase):
         self.assertEqual(alerted, [0, 1, 3, 7, 15, 31, 55, 79])
         self.assertIn("in 24 h", m._notify.call_args[0][1])
 
+    def _fail_at(self, m, clock, t, where="Trading cycle"):
+        """Fail `where` at time `t`; True if that sent an alert."""
+        clock[0] = float(t)
+        before = m._notify.call_count
+        self._fail(m, where)
+        return m._notify.call_count > before
+
+    def _three_hours(self, m, clock):
+        """Fail every 5 minutes for 3 h: alerts at 0, 1 h and 3 h, the next
+        one would be due at 7 h."""
+        alerted = [t / 3600 for t in range(0, 3 * 3600 + 1, 300)
+                   if self._fail_at(m, clock, t)]
+        self.assertEqual(alerted, [0, 1, 3])
+
+    def test_a_failure_after_a_long_quiet_spell_starts_over(self):
+        m = _monitor()
+        clock = [0.0]
+        with mock.patch.object(time, "time", lambda: clock[0]):
+            self._three_hours(m, clock)
+            again = 3 * 3600 + monitor_mod.ERROR_INCIDENT_GAP_S   # exactly the gap
+            self.assertTrue(self._fail_at(m, clock, again))
+            self.assertIn("in 1 h", m._notify.call_args[0][1])
+            self.assertFalse(self._fail_at(m, clock, again + 3599))
+            self.assertTrue(self._fail_at(m, clock, again + 3600))
+            self.assertIn("in 2 h", m._notify.call_args[0][1])
+        # The count is still the one since the monitor started.
+        self.assertIn("(x40)", self.subjects(m)[-1])
+
+    def test_a_shorter_quiet_spell_continues_the_back_off(self):
+        m = _monitor()
+        clock = [0.0]
+        with mock.patch.object(time, "time", lambda: clock[0]):
+            self._three_hours(m, clock)
+            again = 3 * 3600 + monitor_mod.ERROR_INCIDENT_GAP_S - 1
+            self.assertTrue(self._fail_at(m, clock, again))     # 4 h have long passed
+            self.assertIn("in 8 h", m._notify.call_args[0][1])
+            self.assertFalse(self._fail_at(m, clock, again + 3600))
+
+    def test_a_step_failing_in_trading_hours_only_is_one_incident_overnight(self):
+        # Every 5 minutes for 6.5 h a day; the 17.5 h night is not a new
+        # incident, so the days after the first get one alert each.
+        m = _monitor()
+        clock = [0.0]
+        per_day = []
+        with mock.patch.object(time, "time", lambda: clock[0]):
+            for day in range(5):
+                per_day.append(sum(
+                    self._fail_at(m, clock, day * 86400 + i * 300) for i in range(79)))
+        self.assertEqual(per_day, [3, 1, 1, 1, 1])
+
+    def test_a_once_a_day_step_alerts_every_day(self):
+        # A minute earlier each day: 23 h 59 min apart, just under the cap.
+        m = _monitor()
+        clock = [0.0]
+        with mock.patch.object(time, "time", lambda: clock[0]):
+            days = [self._fail_at(m, clock, d * (86400 - 60), "Daily summary")
+                    for d in range(9)]
+        self.assertEqual(days, [True] * 9)
+
     def test_exit_check_keeps_alerting_every_hour(self):
         alerted, m = self._alert_hours(monitor_mod.EXIT_CHECK, 6)
         self.assertEqual(alerted, [0, 1, 2, 3, 4, 5, 6])
@@ -1528,8 +1606,13 @@ LEDGER = {
 
 
 class ReconcileBroker:
-    def __init__(self, positions, summary=None, connect=None):
+    """positions: the cached read; fresh: the uncached read (None = the
+    same as the cached one). Either can be an Exception."""
+
+    def __init__(self, positions, summary=None, connect=None, fresh=None):
         self.positions = positions
+        self.fresh = fresh
+        self.reads = []
         self.summary = summary if summary is not None else {"TotalCashValue": 700000.0}
         self.connect_error = connect
         self.disconnected = 0
@@ -1542,9 +1625,11 @@ class ReconcileBroker:
         self.disconnected += 1
 
     def get_positions(self, fresh=False):
-        if isinstance(self.positions, Exception):
-            raise self.positions
-        return [{"ticker": t, "shares": s} for t, s in self.positions.items()]
+        self.reads.append(fresh)
+        rows = self.fresh if fresh and self.fresh is not None else self.positions
+        if isinstance(rows, Exception):
+            raise rows
+        return [{"ticker": t, "shares": s} for t, s in rows.items()]
 
     def get_account_summary(self):
         if isinstance(self.summary, Exception):
@@ -1723,6 +1808,156 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(self.ledger.read_bytes(), before)
         self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["state.json"])
 
+    # --- the cached positions read is not trusted on its own ---
+
+    def test_a_matching_cached_read_needs_no_second_read(self):
+        b = ReconcileBroker({"7203.T": 100}, fresh={})
+        code, lines, _ = self._run(b)
+        self.assertIsNone(code)
+        self.assertEqual(b.reads, [False])
+        self.assertNotIn("Positions:", self.out.getvalue())
+
+    def test_an_empty_or_stale_cached_read_is_not_drift(self):
+        for cached in ({}, {"7203.T": 50}, {"7203.T": 0}):
+            with self.subTest(cached=cached):
+                b = ReconcileBroker(cached, fresh={"7203.T": 100})
+                code, lines, emails = self._run(b)
+                self.assertIsNone(code)
+                self.assertEqual((lines, emails), ([], []))
+                self.assertEqual(b.reads, [False, True])
+                self.assertIn("match", self.out.getvalue())
+                self.assertNotIn("LOCAL ONLY", self.out.getvalue())
+        self.assertIn("Positions: cached / uncached read differ for 7203.T (0 / 100); "
+                      "the larger count is used", self.out.getvalue())
+
+    def test_a_position_neither_read_shows_is_still_drift(self):
+        b = ReconcileBroker({})
+        code, lines, _ = self._run(b)
+        self.assertEqual(code, cli.RECONCILE_DRIFT_EXIT_CODE)
+        self.assertIn("local=100 (not at the broker)", lines[0])
+        self.assertEqual(b.reads, [False, True])
+        # The two reads agreed: nothing to say about them.
+        self.assertNotIn("Positions:", self.out.getvalue())
+
+    def test_a_short_uncached_reply_does_not_shrink_the_cached_read(self):
+        b = ReconcileBroker({"7203.T": 100, "6758.T": 300}, fresh={})
+        code, lines, _ = self._run(b)
+        self.assertEqual(code, 1)
+        self.assertIn("6758.T: broker=300 (not in local)", lines[0])
+        self.assertNotIn("7203.T Toyota:", lines[0])        # no drift line for it
+
+    def test_a_position_only_the_uncached_read_shows_is_reported(self):
+        b = ReconcileBroker({}, fresh={"7203.T": 100, "6758.T": 300})
+        code, lines, _ = self._run(b)
+        self.assertEqual(code, 1)
+        self.assertIn("6758.T: broker=300 (not in local)", lines[0])
+        self.assertNotIn("7203.T Toyota:", lines[0])
+
+    def test_a_short_position_is_not_dropped_for_being_negative(self):
+        b = ReconcileBroker({}, fresh={"7203.T": 100, "9999.T": -100})
+        code, lines, _ = self._run(b)
+        self.assertEqual(code, 1)
+        self.assertIn("9999.T: broker=-100 (not in local)", lines[0])
+
+    def test_a_failed_uncached_read_leaves_the_cached_result(self):
+        b = ReconcileBroker({}, fresh=RuntimeError("portfolio2 503"))
+        code, lines, _ = self._run(b)
+        self.assertEqual(code, cli.RECONCILE_DRIFT_EXIT_CODE)       # as before the second read
+        self.assertIn("local=100 (not at the broker)", lines[0])
+        self.assertIn("Positions: the uncached read failed (RuntimeError: portfolio2 503); "
+                      "compared with the cached read only", self.out.getvalue())
+        self.assertEqual(b.disconnected, 1)
+
+    def test_an_adapter_without_an_uncached_read_still_reconciles(self):
+        class Old(ReconcileBroker):
+            def get_positions(self):
+                return [{"ticker": "7203.T", "shares": 200}]
+
+        code, lines, _ = self._run(Old({}))
+        self.assertEqual(code, 1)
+        self.assertIn("7203.T Toyota: local=100, broker=200", lines[0])
+
+    def test_two_rows_for_one_ticker_are_added_up(self):
+        class Split(ReconcileBroker):
+            def get_positions(self, fresh=False):
+                return [{"ticker": "7203.T", "shares": 60}, {"ticker": "7203.T", "shares": 40}]
+
+        code, lines, _ = self._run(Split({}))
+        self.assertIsNone(code)
+
+    def test_the_alert_says_when_the_reads_are_in_doubt(self):
+        nothing = "The broker reported no positions at all."
+        # The uncached read failed, and the cached one showed nothing.
+        code, lines, emails = self._run(ReconcileBroker({}, fresh=RuntimeError("portfolio2 503")))
+        self.assertIn("Positions: the uncached read failed (RuntimeError: portfolio2 503)", lines[0])
+        self.assertIn(nothing, lines[0])
+        self.assertEqual(emails[0][1], lines[0])
+        # The two reads differ on a ticker.
+        code, lines, _ = self._run(ReconcileBroker({"7203.T": 40}, fresh={"7203.T": 60}))
+        self.assertIn("7203.T Toyota: local=100, broker=60", lines[0])
+        self.assertIn("Positions: cached / uncached read differ for 7203.T (40 / 60)", lines[0])
+        self.assertNotIn(nothing, lines[0])
+        # Both reads agree, and the broker does hold something else.
+        code, lines, _ = self._run(ReconcileBroker({"6758.T": 300}))
+        self.assertIn("local=100 (not at the broker)", lines[0])
+        self.assertNotIn("Positions:", lines[0])
+        self.assertNotIn(nothing, lines[0])
+
+    def test_no_positions_line_only_when_the_ledger_holds_something(self):
+        # An empty ledger against an empty broker is a match, not an alert.
+        ledger = json.loads(json.dumps(LEDGER))
+        ledger["positions"] = {}
+        self.ledger.write_text(json.dumps(ledger))
+        code, lines, _ = self._run(ReconcileBroker({}))
+        self.assertIsNone(code)
+        self.assertEqual(lines, [])
+        # A cash alert with nothing held on either side does not carry it.
+        b = ReconcileBroker({}, {"TotalCashValue": 600000.0})
+        code, lines, _ = self._run(b, {"reconcile_cash_tolerance": 1})
+        self.assertEqual(code, 1)
+        self.assertIn("cash: ledger minus broker", lines[0])
+        self.assertNotIn("no positions at all", lines[0])
+
+    def test_a_row_with_no_shares_is_not_a_position(self):
+        b = ReconcileBroker({"7203.T": 100, "6758.T": 0})
+        code, lines, _ = self._run(b)
+        self.assertIsNone(code)
+        self.assertEqual(lines, [])
+        self.assertEqual(b.reads, [False])
+
+    # --- a difference on a ticker whose order is still tracked ---
+
+    ORDER = {"order_id": "7", "shares": 100, "filled": 0, "filled_value": 0.0,
+             "signal_price": 2900.0, "submitted_at": "2026-12-10 15:24:00"}
+
+    def _track(self, ticker, side):
+        ledger = json.loads(json.dumps(LEDGER))
+        ledger["pending_orders"] = {ticker: {**self.ORDER, "side": side}}
+        self.ledger.write_text(json.dumps(ledger))
+
+    def test_drift_on_a_ticker_with_a_tracked_order_says_so(self):
+        note = " [a {} order for it is still tracked: a fill may not be booked yet]"
+        cases = [
+            ("7203.T", "SELL", {}, "7203.T Toyota: local=100 (not at the broker)"),
+            ("7203.T", "SELL", {"7203.T": 40}, "7203.T Toyota: local=100, broker=40"),
+            ("6758.T", "BUY", {"7203.T": 100, "6758.T": 300},
+             "6758.T: broker=300 (not in local)"),
+        ]
+        for ticker, side, held, line in cases:
+            with self.subTest(line):
+                self._track(ticker, side)
+                code, lines, _ = self._run(ReconcileBroker(held))
+                self.assertEqual(code, 1)           # still drift, still alerted
+                self.assertIn(line + note.format(side), lines[0])
+
+    def test_no_such_note_without_a_tracked_order(self):
+        self._track("6758.T", "BUY")                # another ticker's order
+        for held in ({}, {"7203.T": 40}, {"7203.T": 100, "9984.T": 300}):
+            with self.subTest(held=held):
+                code, lines, _ = self._run(ReconcileBroker(held))
+                self.assertEqual(code, 1)
+                self.assertNotIn("still tracked", lines[0])
+
     def test_broker_not_enabled_does_nothing(self):
         config = {"market": {"state_dir": str(self.dir)}, "backtest": dict(CFG),
                   "broker": {"enabled": False}}
@@ -1742,6 +1977,78 @@ class ReconcileTests(unittest.TestCase):
                 {}, {"currency_symbol": "¥", "market_name": "JP"}, "s", "m")
         self.assertIs(sent, True)
         email.return_value.send.assert_called_once_with("s", "m")
+
+
+class _PerTicker(Broker):
+    """Broker whose order reply depends on the ticker."""
+
+    def __init__(self, replies):
+        super().__init__(positions={t: 100 for t in replies})
+        self.replies = replies
+
+    def place_order(self, **kw):
+        self.placed.append(kw)
+        reply = self.replies[kw["ticker"]]
+        if isinstance(reply, Exception):
+            raise reply
+        return dict(reply)
+
+
+class ExitLoopTests(_LedgerCase):
+    """One position's exit raising must not keep the others' from going
+    out. It used to: the stop behind it was never sent."""
+
+    # Accepted, with a fill count nothing can parse: booking it raises.
+    POISON = {"order_id": "1", "status": "Submitted", "filled_shares": "n/a"}
+
+    def _two(self, first, second):
+        b = _PerTicker({first[0]: first[1], second[0]: second[1]})
+        t = self.trader(b)
+        del t.positions["7203.T"]
+        self.hold(t, first[0])
+        self.hold(t, second[0])
+        return b, t
+
+    @staticmethod
+    def _check(t, minute):
+        return t.check_stop_loss_take_profit({"1111.T": 900.0, "2222.T": 900.0}, at(minute))
+
+    def test_the_exit_after_one_that_raises_still_goes_out(self):
+        b, t = self._two(("1111.T", self.POISON), ("2222.T", FILLED))
+        actions = self._check(t, 0)
+        self.assertEqual([a["ticker"] for a in actions], ["2222.T"])
+        self.assertEqual([o["ticker"] for o in b.placed], ["1111.T", "2222.T"])
+        self.assertEqual(sorted(t.positions), ["1111.T"])
+        (subject, body), = self.alerts()
+        self.assertEqual(subject, "[kabu-trader] Live SELL FAILED: 1111.T")
+        self.assertIn("stop_loss SELL for 1111.T failed: an unexpected error (ValueError", body)
+        self.assertIn("it is not tracked: check the broker's orders", body)
+        log = self.out.getvalue()
+        self.assertIn("SELL 1111.T (stop_loss) raised ValueError", log)
+        self.assertIn("Traceback (most recent call last)", log)
+
+    def test_sales_made_before_the_error_are_returned_and_saved(self):
+        b, t = self._two(("2222.T", FILLED), ("1111.T", self.POISON))
+        actions = self._check(t, 0)
+        self.assertEqual([a["ticker"] for a in actions], ["2222.T"])
+        saved = json.loads((Path(self._tmp.name) / "state.json").read_text())
+        self.assertEqual(sorted(saved["positions"]), ["1111.T"])
+
+    def test_the_error_alert_is_limited_like_any_failing_sell(self):
+        b, t = self._two(("1111.T", self.POISON), ("2222.T", FILLED))
+        for i in range(31):
+            self._check(t, i)
+        self.assertEqual(self.subjects(), [
+            "[kabu-trader] Live SELL FAILED: 1111.T",
+            "[kabu-trader] Live SELL still failing: 1111.T (31 attempts)",
+        ])
+
+    def test_an_error_that_cannot_be_reported_does_not_stop_the_loop_either(self):
+        b, t = self._two(("1111.T", self.POISON), ("2222.T", FILLED))
+        with mock.patch.object(t, "_alert_sell_failure", side_effect=RuntimeError("boom")):
+            actions = self._check(t, 0)
+        self.assertEqual([a["ticker"] for a in actions], ["2222.T"])
+        self.assertIn("the error could not be reported (boom)", self.out.getvalue())
 
 
 if __name__ == "__main__":

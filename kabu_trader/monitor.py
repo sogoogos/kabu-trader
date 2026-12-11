@@ -40,6 +40,11 @@ FRESH_ACTIONS_MAX_AGE_S = 600
 EXIT_CHECK = "Exit check"
 # Longest gap between two alerts about the same failing step.
 ERROR_ALERT_MAX_INTERVAL_S = 24 * 3600
+# A step that has not failed for this long starts a new incident when it
+# fails again. Longer than the night between two sessions (17.5 h), so a
+# step that only runs in trading hours and fails every day stays one
+# incident; shorter than a day, so a once-a-day step is a new one each day.
+ERROR_INCIDENT_GAP_S = 20 * 3600
 
 
 def _span(seconds: float) -> str:
@@ -242,7 +247,16 @@ class Monitor:
             self._failure_alerts = {}
         state = self._failure_alerts.setdefault(
             f"{where}:{kind}",
-            {"count": 0, "unreported": 0, "alerted_at": None, "interval": 0.0})
+            {"count": 0, "unreported": 0, "alerted_at": None, "interval": 0.0,
+             "last_at": None})
+        now = time.time()
+        # After a long quiet spell what fails now is a new incident: its
+        # alerts start at the first interval again, not where the old one's
+        # back-off had got to (one alert, then nothing for up to a day).
+        quiet = None if state["last_at"] is None else now - state["last_at"]
+        if quiet is not None and not 0 <= quiet < ERROR_INCIDENT_GAP_S:
+            state["alerted_at"] = None
+        state["last_at"] = now
         state["count"] += 1
         state["unreported"] += 1
         try:
@@ -250,7 +264,6 @@ class Monitor:
                 self.monitor_config.get("error_alert_repeat_seconds", 3600)))
         except (TypeError, ValueError):
             repeat = 3600.0
-        now = time.time()
         last = state["alerted_at"]
         if last is not None and 0 <= now - last < state["interval"]:
             return

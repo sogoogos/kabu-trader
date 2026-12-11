@@ -16,6 +16,7 @@ import os
 import stat
 import tempfile
 import time
+import traceback
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -436,13 +437,31 @@ class PaperTrader:
         except Exception as e:
             print(f"Order-failure alert could not be sent: {e}")
 
+    def _report_sell_error(self, ticker: str, reason: str, exc: BaseException,
+                           timestamp: str) -> None:
+        """An exit for `ticker` raised. Log it with its traceback and alert,
+        limited like any other failing SELL. Never raises."""
+        try:
+            print(f"SELL {ticker} ({reason}) raised {type(exc).__name__}: {exc}")
+            print("".join(traceback.format_exception(
+                type(exc), exc, exc.__traceback__)).rstrip())
+            self._alert_sell_failure(
+                ticker, reason, "error",
+                f"an unexpected error ({type(exc).__name__}: {exc}). If an "
+                f"order was sent before the error it is not tracked: check "
+                f"the broker's orders. The traceback is in the container log",
+                timestamp)
+        except Exception as e:  # noqa: BLE001
+            print(f"SELL {ticker}: the error could not be reported ({e})")
+
     def _alert_sell_failure(self, ticker: str, reason: str, kind: str,
                             detail: str, timestamp: str,
                             subject: Optional[str] = None) -> None:
         """A live SELL for `ticker` did not go through. `kind` says how:
         "positions" (the broker's positions could not be read, nothing
-        sent), "order" (the order was not accepted) or "ended" (accepted,
-        then ended without filling). Alert on the first failure and then
+        sent), "order" (the broker did not confirm the order, or refused
+        it), "ended" (accepted, then ended without filling) or "error" (the
+        exit raised). Alert on the first failure and then
         every sell_failure_alert_repeat_minutes while it keeps failing.
 
         Only the repetition of one kind is held back. A kind that is new in
@@ -1226,7 +1245,14 @@ class PaperTrader:
                             )
 
         for ticker, price, reason in tickers_to_close:
-            action = self._sell(ticker, price, reason, timestamp)
+            try:
+                action = self._sell(ticker, price, reason, timestamp)
+            except Exception as e:  # noqa: BLE001
+                # One position's failure must not keep the exits behind it
+                # from going out, nor the ones already made from being
+                # announced: the caller gets `actions` only on return.
+                self._report_sell_error(ticker, reason, e, timestamp)
+                continue
             if action:
                 actions.append(action)
 
@@ -1543,7 +1569,8 @@ class PaperTrader:
             except Exception as e:
                 self._alert_sell_failure(
                     ticker, reason, "order",
-                    f"the order was not accepted ({type(e).__name__}: {e})",
+                    f"the broker did not confirm the order "
+                    f"({type(e).__name__}: {e})",
                     timestamp)
                 return None
             if not _broker_status_ok(order_result.get("status", "")):
