@@ -147,6 +147,12 @@ class Position:
         # split or dividend (which used to compound entry_price every week
         # the bug went undetected — see kabu_trader/monitor.py:365).
         self.last_adjusted_at = last_adjusted_at or entry_date
+        # Date a loss beyond five times the stop was first seen, while it
+        # lasts (PaperTrader._resolve_extreme_loss). Not saved, and on the
+        # position rather than keyed by ticker: a restart, or selling and
+        # buying the ticker again, starts the first day again, which is the
+        # side that does not sell.
+        self.extreme_loss_first_seen: Optional[str] = None
 
     def current_value(self, price: float) -> float:
         return price * self.shares
@@ -220,7 +226,8 @@ class PaperTrader:
     def __init__(self, config: dict, state_dir: Optional[Path] = None,
                  live_broker: Optional["object"] = None,
                  notify: Optional["object"] = None,
-                 order_gate: Optional["object"] = None):
+                 order_gate: Optional["object"] = None,
+                 corp_action_lookup: Optional["object"] = None):
         # notify(subject, message, force_email=...) — set by the monitor to
         # alert (LINE + email) when a live broker order fails/rejects, so a
         # blocked stop/exit can't go unnoticed.
@@ -231,6 +238,12 @@ class PaperTrader:
         # nothing is sent and the ledger is untouched. The cycle-start check
         # alone let a cycle that started before the close trade after it.
         self._order_gate = order_gate
+        # corp_action_lookup(ticker, since_date) -> {"splits": [...],
+        # "dividends": [...]} from data that is minutes old, or None when it
+        # cannot be had. Set by the monitor and asked when a position shows a
+        # loss beyond five times its stop: an unapplied split looks exactly
+        # like that (see _resolve_extreme_loss).
+        self._corp_action_lookup = corp_action_lookup
         self.initial_capital = config.get("initial_capital", 1000000)
         self.commission_rate = config.get("commission_rate", 0.001)
         # Per-order commission floor (account currency). IBKR Japan charges
@@ -363,6 +376,10 @@ class PaperTrader:
         self.ledger_recovery: Optional[str] = None
         # ticker -> date of the last "SELL not sent: ledger on hold" alert.
         self._hold_alerted: Dict[str, str] = {}
+        # Losses beyond five times the stop (see _resolve_extreme_loss).
+        # ticker -> (date, outcomes alerted that day): one alert per ticker,
+        # day and outcome, however often the outcome comes and goes.
+        self._extreme_alerted: Dict[str, tuple] = {}
 
         self._load()
 
@@ -811,6 +828,157 @@ class PaperTrader:
             return max(self.atr_stop_min_pct, min(self.atr_stop_max_pct, raw))
         return self.stop_loss_pct
 
+    def _extreme_loss_floor_pct(self, pos: "Position") -> float:
+        """P&L (in %) at or below which a loss is too large to be taken at
+        face value: five times the position's stop."""
+        return -self._effective_stop_pct(pos) * 100 * 5
+
+    def _extreme_alert(self, ticker: str, timestamp: str, outcome: str,
+                       subject: str, message: str) -> None:
+        """Alert once per ticker, day and outcome; print every time.
+
+        The outcomes of a day are remembered as a set, not as the last one:
+        the data can be readable on one check and not on the next for hours,
+        and each flip would otherwise alert again on both channels.
+        """
+        today = timestamp[:10]
+        day, seen = self._extreme_alerted.get(ticker, ("", set()))
+        if day != today:
+            seen = set()
+        if outcome in seen:
+            print(f"{ticker}: loss beyond five times the stop, {outcome} "
+                  f"(alerted earlier today)")
+            return
+        seen.add(outcome)
+        self._extreme_alerted[ticker] = (today, seen)
+        self._alert_live(subject, message + " (No repeat of this alert today.)")
+
+    def _resolve_extreme_loss(self, ticker: str, pos: "Position", price: float,
+                              timestamp: str) -> str:
+        """Decide what a loss beyond five times the stop is.
+
+        Returns "adjusted" (a corporate action was found and applied, and the
+        loss is ordinary again), "exit" (a real loss: the stop applies) or
+        "hold" (it may be a split, or nobody can tell right now: no exit of
+        any kind for this position on this check).
+
+        Two sources, and a real loss needs both to say so:
+        - the corporate-actions data, asked fresh. It is where the ratio to
+          apply comes from. It can lag on the day itself, and it is the same
+          provider whose adjusted prices may have caused the question;
+        - with a live broker, the share count there. A different count means
+          the ledger and the broker disagree about the position, a split
+          being the usual reason. The same count proves less: on the ex-date
+          of a TSE split the price is already divided, while the new shares
+          are credited on the effective date, two business days later, and
+          when a broker starts to show them is up to the broker.
+        So "no split in the data, same share count" is also what a split looks
+        like on its first day when the data is late. On the day such a loss is
+        first seen the answer is therefore always "hold": the alert says that
+        it is probably real and can be sold by hand. From the next trading day
+        on, the same two answers mean "exit".
+        Without a broker the data alone decides, by the same first-day rule,
+        so that a paper ledger behaves as the live one would.
+
+        "hold" alerts, once per ticker, day and reason, and is asked again on
+        the next check. It is the answer whenever something is missing,
+        because the two mistakes are not equal: an exit on a split sells real
+        shares at half price and leaves the shares credited later in no
+        ledger; a hold on a real loss is known to a human within the minute.
+        """
+        if self.orders_on_hold:
+            # Nothing is sent while the ledger is unconfirmed, and nothing is
+            # asked of the broker either. _sell says why, once a day.
+            return "exit"
+
+        today = timestamp[:10]
+        if pos.extreme_loss_first_seen is None:
+            pos.extreme_loss_first_seen = today
+        first_day = pos.extreme_loss_first_seen == today
+        loss = f"{pos.pnl_pct(price):.1f}%"
+        floor = f"{self._extreme_loss_floor_pct(pos):.0f}%"
+        found = None            # None: not known. dict: the data answered.
+        if self._corp_action_lookup is not None:
+            try:
+                found = self._corp_action_lookup(ticker, pos.last_adjusted_at)
+            except Exception as e:
+                print(f"Corporate-actions lookup for {ticker} failed: {e}")
+        if found and (found.get("splits") or found.get("dividends")):
+            applied = self.apply_corporate_actions({ticker: found})
+            if applied and pos.pnl_pct(price) > self._extreme_loss_floor_pct(pos):
+                what = "; ".join(f"{a['reason']} on {a['timestamp'][:10]}" for a in applied)
+                self._extreme_alert(
+                    ticker, timestamp, "adjusted",
+                    f"Corporate action applied: {ticker}",
+                    f"{ticker} looked like a {loss} loss (beyond {floor}, five "
+                    f"times its stop). The corporate-actions data explains it: "
+                    f"{what}. The ledger is adjusted: entry {pos.entry_price:.2f}, "
+                    f"{pos.shares} shares, now at {pos.pnl_pct(price):+.1f}%. "
+                    f"No exit was triggered by it.")
+                pos.extreme_loss_first_seen = None
+                return "adjusted"
+            loss = f"{pos.pnl_pct(price):.1f}%"     # still beyond the floor
+
+        if found is None:
+            data_says = "the corporate-actions data could not be read"
+        else:
+            data_says = "the corporate-actions data shows no split to apply"
+
+        held = pos.shares
+        broker_says = ""
+        if self.live_broker is not None:
+            try:
+                held = self._broker_shares(ticker, want=pos.shares)
+            except Exception as e:
+                held = None
+                broker_says = f"the broker's share count could not be read ({e})"
+            else:
+                if held == pos.shares:
+                    broker_says = f"the broker holds {held} shares, as the ledger does"
+                else:
+                    broker_says = (f"the broker holds {held} shares, the ledger "
+                                   f"{pos.shares}")
+
+        evidence = data_says + (f"; {broker_says}" if broker_says else "")
+        looks_real = found is not None and held == pos.shares
+        if looks_real and not first_day:
+            self._extreme_alert(
+                ticker, timestamp, "exit",
+                f"Gap through the stop: {ticker}",
+                f"{ticker} is at {loss}, beyond {floor} (five times its stop of "
+                f"{self._effective_stop_pct(pos) * 100:.1f}%). It is a real loss: "
+                f"{evidence}, on a later day than the one it was first seen. A "
+                f"stop-loss exit is due; the order goes out as soon as orders "
+                f"can be sent.")
+            return "exit"
+
+        if looks_real:
+            self._extreme_alert(
+                ticker, timestamp, "hold:first-day",
+                f"Exit WITHHELD today, probably a real loss: {ticker}",
+                f"{ticker} is at {loss}, beyond {floor} (five times its stop). "
+                f"It is probably a real loss: {evidence}. But on the first day "
+                f"that is also what a split looks like while its data is late, "
+                f"so no exit of any kind is sent for it today. Sell by hand if "
+                f"it is real. From the next trading day on it is sold "
+                f"automatically if the data still shows no split.")
+            return "hold"
+
+        reason = ("unreadable" if found is None else "no-split") + (
+            "" if self.live_broker is None else
+            "|broker-unreadable" if held is None else
+            "|count-differs" if held != pos.shares else "|count-same")
+        self._extreme_alert(
+            ticker, timestamp, f"hold:{reason}",
+            f"Exit WITHHELD, possible split: {ticker}",
+            f"{ticker} is at {loss}, beyond {floor} (five times its stop). No "
+            f"exit of any kind is sent for it, because this cannot be told "
+            f"apart from a split the ledger does not know yet: {evidence}. If "
+            f"it is a real loss, sell by hand. If it is a split, the ledger "
+            f"adjusts itself once the data shows it; this is checked again on "
+            f"every pass.")
+        return "hold"
+
     def check_stop_loss_take_profit(
         self, prices: Dict[str, float], timestamp: str
     ) -> List[dict]:
@@ -838,25 +1006,28 @@ class PaperTrader:
 
             pnl_pct = pos.pnl_pct(price)
 
-            # Defensive guard against unrecorded corporate actions. The corp-
-            # action check is throttled, so a 2:1 split that fires today will
-            # show as pnl_pct ≈ -50% until apply_corporate_actions runs and
-            # divides entry_price by the ratio. Without this guard, stop_loss
-            # would fire immediately on the post-split price and close the
-            # position at a fake -5%. Threshold: 5× the stop_loss_pct (e.g.,
-            # -25% when stop is -5%) — well beyond a typical daily move,
-            # safely inside split territory. Real -25% one-cycle crashes do
-            # exist but are best handled by max_hold_days / rotation_out /
-            # discretionary review rather than blind stop fire.
+            # A loss beyond five times the stop is either a split the ledger
+            # does not know yet (2:1 shows as -50% until entry_price is
+            # divided by the ratio) or a real gap through the stop. Selling
+            # on the first is a fake stop-out at post-split prices and share
+            # counts; not selling on the second leaves the position without
+            # any exit. This used to skip the position on every check, with
+            # a log line only, time exit included, for as long as the loss
+            # stayed beyond the floor. Now it finds out which one it is.
             stop_pct = self._effective_stop_pct(pos)
-            corp_action_floor = -stop_pct * 100 * 5
-            if pnl_pct <= corp_action_floor:
-                print(
-                    f"Warning: {ticker} pnl_pct={pnl_pct:.1f}% beyond plausible "
-                    f"single-cycle move ({corp_action_floor:.0f}%); "
-                    f"suspecting unrecorded corp action, skipping stop_loss"
-                )
-                continue
+            if pnl_pct > self._extreme_loss_floor_pct(pos):
+                pos.extreme_loss_first_seen = None
+            else:
+                verdict = self._resolve_extreme_loss(ticker, pos, price, timestamp)
+                if verdict == "hold":
+                    continue
+                # "adjusted": a corporate action was applied and the loss is
+                # ordinary again. "exit": it is real. Either way the normal
+                # checks decide, on the numbers as they are now.
+                if price > pos.high_water_mark:
+                    pos.high_water_mark = price
+                pnl_pct = pos.pnl_pct(price)
+                stop_pct = self._effective_stop_pct(pos)
 
             if pnl_pct <= -stop_pct * 100:
                 tickers_to_close.append((ticker, price, "stop_loss"))
@@ -1682,6 +1853,10 @@ class PaperTrader:
                 pos.entry_price = pos.entry_price / ratio
                 pos.shares = int(round(pos.shares * ratio))
                 pos.high_water_mark = pos.high_water_mark / ratio
+                if pos.entry_atr:
+                    # In price units like the entry: left as it was, a 2:1
+                    # split doubled the ATR stop distance in percent.
+                    pos.entry_atr = pos.entry_atr / ratio
                 entry = {
                     "action": "ADJUST_SPLIT",
                     "ticker": ticker,

@@ -357,6 +357,27 @@ Or use environment variable: `export OPENAI_API_KEY="sk-..."`
 
 Every paper trade is also written to `paper_trading*/trades.csv` for spreadsheet review.
 
+### Splits, dividends and very large losses
+
+Splits and dividends of held positions are read from Yahoo once a day and
+applied to the ledger (entry price, share count, high-water mark, entry ATR;
+dividends are credited to cash).
+
+A loss of five times the stop or more (-20% for a 4% stop) is not taken at
+face value: a 2:1 split the ledger does not know yet looks like -50%. The exit
+check asks for fresh corporate-actions data and, with a live broker, compares
+the share count there with the ledger:
+
+| What it finds | What happens |
+|---|---|
+| A split (or dividend) that explains the loss | Applied to the ledger; nothing is sold because of it. One alert. |
+| No split in the data, and the broker holds the ledger's share count, **on the first day** the loss is seen | Probably a real loss, but not sold that day: on the ex-date of a split the data can be late and the broker may not show the new shares yet (they are credited two business days later). One alert ("Exit WITHHELD today, probably a real loss"). Sell by hand if it is real. |
+| The same, on a later trading day | A real loss: a stop-loss exit is due. One alert ("Gap through the stop"). |
+| Anything else: the data cannot be read, or the broker's share count differs or cannot be read | No exit of any kind for that position, time exit included. One alert per day and reason ("Exit WITHHELD, possible split"); asked again on every check. Sell by hand if it is a real loss. |
+
+Without a broker (paper) the data alone decides, by the same first-day rule.
+The first day is kept in memory: after a restart it starts again.
+
 ### Performance Report
 
 `scripts/perf_report.py` reads the `trades.csv` ledgers and prints a per-environment

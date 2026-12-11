@@ -536,6 +536,8 @@ def _open_ledger(backtest_cfg: dict, monitor, state_dir, live_broker,
             backtest_cfg, state_dir=state_dir, live_broker=live_broker,
             notify=(monitor._notify if live_broker is not None else None),
             order_gate=(monitor._order_block_reason if live_broker is not None else None),
+            # Paper ledgers too: a split looks the same to them.
+            corp_action_lookup=getattr(monitor, "fresh_corporate_actions", None),
         )
     except LedgerError as e:
         console.print(f"[bold red]Ledger unusable: {e}[/bold red]")

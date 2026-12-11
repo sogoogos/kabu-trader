@@ -29,6 +29,11 @@ from .corporate_actions import CorporateActionsTracker
 from .paper_trader import PaperTrader
 from .market_calendar import calendar_available, holiday_name, is_trading_day
 
+# How old a corporate-actions answer may be when the exit check needs to know
+# whether a large loss is a split (see Monitor.fresh_corporate_actions).
+FRESH_ACTIONS_MAX_AGE_S = 600
+
+
 # Midday break with no continuous trading, per market (local time). A MKT
 # order sent inside it sits PreSubmitted until the afternoon open auction, so
 # the fill poll times out and the BUY is booked at the stale signal price.
@@ -436,15 +441,12 @@ class Monitor:
     def _check_corporate_actions(self):
         """Apply any splits/dividends that occurred for held positions.
 
-        Runs daily. Weekly was too coarse — between split day and the next
-        weekly run, the yfinance auto_adjust re-bases live prices but
-        entry_price stays pre-split, so pnl_pct shows ≈ -50% on a 2:1 split
-        and the stop_loss would fire at fake -5%. With the post-fill guard
-        in check_stop_loss_take_profit catching extreme moves and the
-        adjustment running daily, the residual window shrinks to <24h
-        and is itself protected by the guard. The actual yfinance fetch
-        is throttled separately by CorporateActionsTracker's 7-day cache,
-        so daily polling here costs only dict lookups.
+        Runs daily, and the tracker's cache lives a little under a day, so an
+        event is applied within about a day of its date. Until then the
+        yfinance auto_adjust has already re-based live prices while
+        entry_price is still pre-split: pnl_pct shows ≈ -50% on a 2:1 split.
+        That window is covered by check_stop_loss_take_profit, which asks
+        fresh_corporate_actions before it treats such a loss as real.
         """
         if not self.paper_trader or not self.paper_trader.positions:
             return
@@ -483,6 +485,17 @@ class Monitor:
                     )
 
         self._last_actions_check = now
+
+    def fresh_corporate_actions(self, ticker: str, since: str):
+        """Splits and dividends of `ticker` after `since`, from an answer at
+        most FRESH_ACTIONS_MAX_AGE_S old. None if it cannot be had right now.
+
+        For the ledger's exit check (PaperTrader.corp_action_lookup): a loss
+        beyond five times the stop is either a split the ledger does not know
+        yet or a real gap, and the daily check above is too slow to tell.
+        """
+        return self.corporate_actions.get_actions_since(
+            ticker, since, max_age=FRESH_ACTIONS_MAX_AGE_S)
 
     def _send_daily_summary(self):
         """Send a LINE end-of-day summary of paper trading performance.
