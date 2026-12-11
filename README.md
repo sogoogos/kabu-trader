@@ -163,8 +163,9 @@ python3 -m kabu_trader.cli monitor --paper --once
 # Check paper trading results (works even when monitor is stopped)
 python3 -m kabu_trader.cli report
 
-# Reset paper trading state and start fresh
-python3 -m kabu_trader.cli report --reset
+# Reset paper trading state and start fresh (keeps a copy of the old ledger;
+# refused when broker.enabled is true unless broker.paper is true)
+python3 -m kabu_trader.cli report --reset --yes
 
 # Show live IBKR account state — cash, positions, working orders, today's fills
 # (requires the broker block in config to be enabled; see "IBKR Live Trading Setup")
@@ -202,7 +203,21 @@ python3 -m kabu_trader.cli monitor --paper
 - Max 5 concurrent positions, 10% of capital per trade
 - Lot size 100 for JP (TSE round lots), 1 for US
 - State saved per-market: `paper_trading/state.json` (JP) and
-  `paper_trading_us/state.json` (US) — each survives restarts independently
+  `paper_trading_us/state.json` (US) — each survives restarts independently.
+  The file is replaced atomically, and `state.json.prev` holds the ledger as
+  it was one save earlier. If `state.json` is missing or damaged at start,
+  the previous copy is loaded with a warning; if neither is usable the
+  monitor refuses to start rather than begin with an empty ledger
+- With a live broker, a ledger loaded from its previous copy is **on hold**:
+  the copy may lack the last order, so no order is sent (stops included) and
+  nothing is saved. The monitor says so by LINE + email at start and once
+  per ticker per day when an exit is held back. To end the hold, compare
+  positions and working orders with the broker (`reconcile`, `broker`), put
+  the checked ledger in place as `state.json` (`cp state.json.prev
+  state.json` if the copy matches) and restart the monitor. What happened
+  during the hold is not kept: a fill of an order the copy still tracks is
+  announced, then booked and announced again after the restart, and the
+  high-water marks and daily snapshots of that period are missing
 - LINE notifications tagged with `🧪 PAPER TEST` and `[JP]` / `[US]` so you
   can tell the markets apart
 - Check results any time with `python3 -m kabu_trader.cli report` (or

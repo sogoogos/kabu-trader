@@ -10,7 +10,11 @@ Persists all state to disk so it survives restarts. Tracks:
 from __future__ import annotations
 
 import csv
+import io
 import json
+import os
+import stat
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -19,6 +23,99 @@ from typing import Dict, List, Optional
 
 PROJECT_ROOT = Path(__file__).parent.parent
 DEFAULT_DATA_DIR = PROJECT_ROOT / "paper_trading"
+
+STATE_FILE = "state.json"
+# The ledger as it was before the last save. Not "state.json.bak": that is
+# the name a hand-made backup is most likely to have, and this file is
+# overwritten on every save.
+PREVIOUS_STATE_FILE = "state.json.prev"
+
+
+class LedgerError(RuntimeError):
+    """The ledger on disk is unusable and no usable previous copy exists.
+
+    Raised instead of starting an empty ledger: with open positions at the
+    broker, "no positions, all cash" is the most expensive wrong answer.
+    """
+
+
+def _fsync_dir(directory: Path) -> None:
+    """Make a rename inside `directory` durable. Best effort: not every
+    platform or filesystem lets a directory be opened and synced."""
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _atomic_write(path: Path, data: bytes, like: Optional[Path] = None) -> None:
+    """Replace `path` with `data`; a crash at any point leaves the old file
+    or the new one, never a part of either.
+
+    Writing in place truncates first: a kill, a full disk or a power cut
+    between the truncate and the last byte left a ledger that no longer
+    parsed. Here the bytes go to a temp file in the same directory, are
+    synced to disk, and only then renamed over the target. Mode and owner of
+    the file being replaced are kept, so whoever could read it before (host
+    cron jobs, the operator) still can. A symlink is followed, as a plain
+    write did: the file it points at is replaced, not the link.
+
+    `like` names the file whose mode and owner the result should have, for
+    copies of the ledger: they hold the same positions and must not be
+    readable by anyone the ledger itself is closed to.
+    """
+    path = Path(os.path.realpath(path))
+    mode = owner = None
+    for source in (like, path):
+        if source is None:
+            continue
+        try:
+            st = os.stat(source)
+        except OSError:
+            continue
+        mode, owner = stat.S_IMODE(st.st_mode), (st.st_uid, st.st_gid)
+        break
+    if mode is None:  # new file: what open(path, "w") would have given it
+        umask = os.umask(0)
+        os.umask(umask)
+        mode = 0o666 & ~umask
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        if owner is not None:
+            st = os.stat(tmp)
+            if (st.st_uid, st.st_gid) != owner:
+                try:
+                    os.chown(tmp, *owner)
+                except OSError:
+                    pass  # not root: the new file belongs to this process
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    _fsync_dir(path.parent)
+
+
+def _file_signature(path: Path) -> Optional[tuple]:
+    """Identity of the file at `path` right now, or None if it is not there."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_ino, st.st_size, st.st_mtime_ns)
 
 
 class Position:
@@ -256,6 +353,17 @@ class PaperTrader:
         # so the trade log, summary, and notification flows work the same.
         self.live_broker = live_broker
 
+        # What _save last put on disk (or _load found there), and the file it
+        # became: lets _save skip a write that would change nothing.
+        self._saved_state: Optional[bytes] = None
+        self._saved_signature: Optional[tuple] = None
+        self._saved_csv: Optional[bytes] = None
+        # Set by _load when state.json was missing or unusable and the
+        # previous copy was loaded instead: the text of the warning.
+        self.ledger_recovery: Optional[str] = None
+        # ticker -> date of the last "SELL not sent: ledger on hold" alert.
+        self._hold_alerted: Dict[str, str] = {}
+
         self._load()
 
     def _alert_order_failure(self, action: str, ticker: str, detail: str) -> None:
@@ -317,32 +425,183 @@ class PaperTrader:
         except Exception as e:
             print(f"Live-order alert could not be sent: {e}")
 
+    @property
+    def orders_on_hold(self) -> bool:
+        """True while a live ledger that was loaded from its previous copy has
+        not been confirmed by a human.
+
+        That copy is one save older, and the save that is missing may be the
+        one that recorded an order: a working SELL would be sent a second
+        time (the broker still holds the shares, so the quantity clamp does
+        not stop it), a filled BUY would be bought again and its first lot
+        left without a stop. So nothing is sent, and nothing is saved either:
+        writing the unconfirmed ledger to state.json would make the next
+        start look clean. Putting a checked state.json in place and
+        restarting ends the hold.
+        """
+        return self.ledger_recovery is not None and self.live_broker is not None
+
+    def _held_back(self, side: str, ticker: str, reason: str = "",
+                   timestamp: str = "") -> bool:
+        """True (and say why) if the order must wait for the ledger to be
+        confirmed. A held-back exit alerts once per ticker per day."""
+        if not self.orders_on_hold:
+            return False
+        what = f"{side} {ticker}" + (f" ({reason})" if reason else "")
+        print(f"Live {what} not sent: the ledger was loaded from its previous "
+              f"copy and is not confirmed yet")
+        if side == "SELL":
+            today = timestamp[:10]
+            if self._hold_alerted.get(ticker) != today:
+                self._hold_alerted[ticker] = today
+                self._alert_live(
+                    f"Live SELL held back, ledger not confirmed: {ticker}",
+                    f"{reason} SELL for {ticker} was NOT sent: {STATE_FILE} was "
+                    f"missing or damaged at start and the ledger in use is its "
+                    f"previous copy. No order goes out until a checked "
+                    f"{STATE_FILE} is in place and the monitor is restarted. "
+                    f"(No repeat of this alert for {ticker} today.)")
+        return True
+
     def _state_path(self) -> Path:
         self.state_dir.mkdir(parents=True, exist_ok=True)
-        return self.state_dir / "state.json"
+        return self.state_dir / STATE_FILE
+
+    def _previous_path(self) -> Path:
+        return self.state_dir / PREVIOUS_STATE_FILE
+
+    @staticmethod
+    def _parse_state(raw: bytes) -> dict:
+        """Ledger fields from the bytes of a state file. Raises if the bytes
+        are not a ledger this code can run on (truncated, not JSON, not an
+        object, a position without its required fields)."""
+        state = json.loads(raw.decode("utf-8"))
+        if not isinstance(state, dict):
+            raise ValueError(f"top level is {type(state).__name__}, not an object")
+        return {
+            "initial_capital": state.get("initial_capital"),
+            "cash": state.get("cash"),
+            "positions": {
+                k: Position.from_dict(v) for k, v in state.get("positions", {}).items()
+            },
+            "trade_log": state.get("trade_log", []),
+            "daily_snapshots": state.get("daily_snapshots", []),
+            "last_exit": state.get("last_exit", {}),
+            # Absent from ledgers written before working orders were tracked.
+            "pending_orders": state.get("pending_orders") or {},
+        }
+
+    def _read_state(self, path: Path):
+        """(fields, raw bytes, problem) for a state file. fields is None when
+        the file is missing (problem None) or unusable (problem says why)."""
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            return None, None, None
+        except OSError as e:
+            return None, None, f"cannot be read ({e})"
+        try:
+            return self._parse_state(raw), raw, None
+        except Exception as e:  # noqa: BLE001 - any failure means "not a ledger"
+            return None, raw, f"is not a usable ledger ({type(e).__name__}: {e})"
+
+    def _apply_state(self, fields: dict) -> None:
+        if fields["initial_capital"] is not None:
+            self.initial_capital = fields["initial_capital"]
+        self.cash = fields["cash"] if fields["cash"] is not None else self.initial_capital
+        self.positions = fields["positions"]
+        self.trade_log = fields["trade_log"]
+        self.daily_snapshots = fields["daily_snapshots"]
+        self.last_exit = fields["last_exit"]
+        self.pending_orders = fields["pending_orders"]
 
     def _load(self):
-        """Load state from disk."""
+        """Load state from disk.
+
+        state.json missing with no previous copy is a new ledger. Anything
+        else that is not a clean load either falls back to the previous copy
+        (and says so, loudly: that copy is one save older) or raises
+        LedgerError. It never starts empty over an existing ledger.
+        """
         path = self._state_path()
-        if not path.exists():
+        fields, raw, problem = self._read_state(path)
+        if fields is not None:
+            self._apply_state(fields)
+            self._saved_state = raw
+            self._saved_signature = _file_signature(path)
             return
 
-        with open(path) as f:
-            state = json.load(f)
+        prev = self._previous_path()
+        prev_fields, _, prev_problem = self._read_state(prev)
+        if problem is None and prev_fields is None and prev_problem is None:
+            return  # no ledger yet
 
-        self.initial_capital = state.get("initial_capital", self.initial_capital)
-        self.cash = state.get("cash", self.initial_capital)
-        self.positions = {
-            k: Position.from_dict(v) for k, v in state.get("positions", {}).items()
-        }
-        self.trade_log = state.get("trade_log", [])
-        self.daily_snapshots = state.get("daily_snapshots", [])
-        self.last_exit = state.get("last_exit", {})
-        # Absent from ledgers written before working orders were tracked.
-        self.pending_orders = state.get("pending_orders") or {}
+        what = f"{path} {problem or 'is missing'}"
+        if prev_fields is None:
+            raise LedgerError(
+                f"{what} and its previous copy {prev.name} "
+                f"{prev_problem or 'does not exist'}. Not starting with an empty "
+                f"ledger. Restore {path.name} from a backup, or move both files "
+                f"away to start a new ledger."
+            )
+        self._apply_state(prev_fields)
+        self.ledger_recovery = (
+            f"{what}. Loaded the previous copy {prev.name} instead: it is one "
+            f"save older, so the last trade, working order or high-water mark "
+            f"may be missing."
+        )
+        if self.live_broker is not None:
+            self.ledger_recovery += (
+                f" NO ORDERS ARE SENT, stops included, and nothing is saved "
+                f"until this is resolved: compare positions and working orders "
+                f"with the broker (cli commands `reconcile` and `broker`), put "
+                f"the checked ledger in place as {path.name} (the previous "
+                f"copy, if it matches) and restart the monitor.")
+        if problem is None:
+            self.ledger_recovery += (
+                f" If a new, empty ledger was intended, remove {prev.name} too.")
+        self._alert_live("Ledger loaded from its previous copy", self.ledger_recovery)
+
+    def _keep_previous(self, path: Path) -> None:
+        """Before state.json is replaced, keep what it holds now.
+
+        A file that loads becomes state.json.prev. One that does not (edited
+        by hand into something invalid, damaged on disk) must not overwrite
+        the last good copy: it is set aside under its own name instead. A
+        failure here is reported and does not stop the save.
+        """
+        fields, raw, problem = self._read_state(path)
+        if raw is None:
+            if problem:
+                print(f"Ledger: {path} {problem}; previous copy not updated")
+            return
+        try:
+            if fields is not None:
+                _atomic_write(self._previous_path(), raw, like=path)
+            else:
+                aside = path.with_name(
+                    f"{path.name}.corrupt-{datetime.now().strftime('%Y%m%d-%H%M%S')}")
+                _atomic_write(aside, raw, like=path)
+                print(f"Ledger: {path} {problem}; kept as {aside.name}, "
+                      f"{PREVIOUS_STATE_FILE} left as it was")
+        except OSError as e:
+            print(f"Ledger: could not keep the previous copy of {path}: {e}")
 
     def _save(self):
-        """Save state to disk."""
+        """Save state to disk, if it differs from what is there.
+
+        Called after every step that may have changed the ledger, which is
+        far more often than it changes (once per non-HOLD signal, dozens of
+        times a cycle), so an unchanged ledger is not rewritten. "Unchanged"
+        is decided on the serialized state, not on what the caller did: a
+        high-water mark moved by an exit check is saved by whichever call
+        comes next. A file someone else replaced since our last write is
+        overwritten, as before.
+
+        Nothing is written while orders are on hold (see orders_on_hold).
+        """
+        if self.orders_on_hold:
+            return
         state = {
             "initial_capital": self.initial_capital,
             "cash": self.cash,
@@ -352,10 +611,14 @@ class PaperTrader:
             "last_exit": self.last_exit,
             "pending_orders": self.pending_orders,
         }
+        data = json.dumps(state, indent=2, ensure_ascii=False).encode("utf-8")
 
         path = self._state_path()
-        with open(path, "w") as f:
-            json.dump(state, f, indent=2, ensure_ascii=False)
+        if data != self._saved_state or _file_signature(path) != self._saved_signature:
+            self._keep_previous(path)
+            _atomic_write(path, data)
+            self._saved_state = data
+            self._saved_signature = _file_signature(path)
 
         self._save_trades_csv()
 
@@ -368,15 +631,26 @@ class PaperTrader:
             "cost", "proceeds", "entry_price", "pnl", "pnl_pct",
             "score", "reason", "reasons", "held_since",
         ]
+        buf = io.StringIO(newline="")
+        writer = csv.DictWriter(buf, fieldnames=fieldnames, extrasaction="ignore")
+        writer.writeheader()
+        for trade in self.trade_log:
+            row = dict(trade)
+            if isinstance(row.get("reasons"), list):
+                row["reasons"] = " | ".join(row["reasons"])
+            writer.writerow(row)
+        data = buf.getvalue().encode("utf-8")
+
         path = self.state_dir / "trades.csv"
-        with open(path, "w", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
-            writer.writeheader()
-            for trade in self.trade_log:
-                row = dict(trade)
-                if isinstance(row.get("reasons"), list):
-                    row["reasons"] = " | ".join(row["reasons"])
-                writer.writerow(row)
+        if self._saved_csv is None:
+            try:
+                self._saved_csv = path.read_bytes()
+            except OSError:
+                pass
+        if data == self._saved_csv and path.exists():
+            return
+        _atomic_write(path, data)
+        self._saved_csv = data
 
     def process_signal(
         self,
@@ -618,8 +892,20 @@ class PaperTrader:
             if action:
                 actions.append(action)
 
-        if actions:
+        # Not only when something was sold: a high-water mark raised above is
+        # ledger state too. It used to reach the disk only with the next
+        # signal or snapshot, so a restart in between armed the trailing stop
+        # from a stale, lower high. _save skips the write when nothing moved.
+        try:
             self._save()
+        except OSError as e:
+            if actions:
+                raise
+            # Nothing was sold: before this save existed, nothing here could
+            # fail, and the fast-stop loop does not catch exceptions. The
+            # high stays in memory and goes out with the next save.
+            print(f"Ledger: could not save after the exit check ({e}); "
+                  f"the next save retries")
 
         return actions
 
@@ -694,6 +980,8 @@ class PaperTrader:
         unfilled remainder is tracked in pending_orders and booked by
         poll_pending_orders when it fills.
         """
+        if self._held_back("BUY", ticker):
+            return None
         if ticker in self.pending_orders:
             order = self.pending_orders[ticker]
             print(f"BUY {ticker} not sent: {order.get('side')} order "
@@ -854,6 +1142,8 @@ class PaperTrader:
         """
         pos = self.positions.get(ticker)
         if not pos:
+            return None
+        if self._held_back("SELL", ticker, reason, timestamp):
             return None
         order = self.pending_orders.get(ticker)
         if order is not None:
@@ -1493,6 +1783,22 @@ class PaperTrader:
             "total_pnl": sum(t.get("pnl", 0) for t in closed_trades),
             "days_running": len(self.daily_snapshots),
         }
+
+    def backup_ledger(self, label: str) -> List[Path]:
+        """Copy state.json and trades.csv to <name>.<label>-<timestamp> in the
+        state directory. Returns the copies made (none for a new ledger)."""
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        copies = []
+        for name in (STATE_FILE, "trades.csv"):
+            src = self.state_dir / name
+            try:
+                data = src.read_bytes()
+            except FileNotFoundError:
+                continue
+            dst = src.with_name(f"{name}.{label}-{stamp}")
+            _atomic_write(dst, data, like=src)
+            copies.append(dst)
+        return copies
 
     def reset(self):
         """Reset all paper trading state."""
