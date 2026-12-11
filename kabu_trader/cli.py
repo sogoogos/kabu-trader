@@ -547,17 +547,19 @@ def _reset_ledger(config, trader, *, confirmed):
     """`report --reset`: erase a paper ledger, deliberately and recoverably.
 
     The command used to overwrite whatever ledger the config pointed at the
-    moment it ran. Now it refuses the ledger of a live account, needs --yes,
-    and keeps a copy of what it erases.
+    moment it ran. Now it refuses a broker-backed ledger unless the config
+    says broker.paper true, needs --yes, and keeps a copy of what it erases.
     """
     broker_cfg = config.get("broker", {})
-    if broker_cfg.get("enabled", False) and not broker_cfg.get("paper", True):
+    if broker_cfg.get("enabled", False) and broker_cfg.get("paper") is not True:
         # An emptied ledger leaves the account's real positions without
-        # stops and shows the account as all cash.
+        # stops and shows the account as all cash. broker.paper must say
+        # true in so many words: elsewhere a missing key reads as paper, and
+        # this is not the place to guess.
         console.print(
-            f"[bold red]Not reset: this config trades a live account "
-            f"(broker.enabled true, broker.paper false), and {trader.state_dir} "
-            f"is the only record of its positions.[/bold red]\n"
+            f"[bold red]Not reset: broker.enabled is true and broker.paper is "
+            f"not true, so this config may trade a live account, and "
+            f"{trader.state_dir} is the only record of its positions.[/bold red]\n"
             f"To start over on purpose, stop the monitor and move the ledger "
             f"files away by hand."
         )
@@ -1294,7 +1296,7 @@ Examples:
     # Report
     rp = subparsers.add_parser("report", help="Show paper trading report")
     rp.add_argument("--reset", action="store_true",
-                    help="Reset paper trading state (needs --yes; refused for a live account)")
+                    help="Reset paper trading state (needs --yes; with broker.enabled, needs broker.paper true)")
     rp.add_argument("--yes", action="store_true",
                     help="Confirm --reset; a copy of the erased ledger is kept")
     rp.set_defaults(func=cmd_report)

@@ -54,7 +54,7 @@ def _fsync_dir(directory: Path) -> None:
         os.close(fd)
 
 
-def _atomic_write(path: Path, data: bytes) -> None:
+def _atomic_write(path: Path, data: bytes, like: Optional[Path] = None) -> None:
     """Replace `path` with `data`; a crash at any point leaves the old file
     or the new one, never a part of either.
 
@@ -65,15 +65,22 @@ def _atomic_write(path: Path, data: bytes) -> None:
     the file being replaced are kept, so whoever could read it before (host
     cron jobs, the operator) still can. A symlink is followed, as a plain
     write did: the file it points at is replaced, not the link.
+
+    `like` names the file whose mode and owner the result should have, for
+    copies of the ledger: they hold the same positions and must not be
+    readable by anyone the ledger itself is closed to.
     """
     path = Path(os.path.realpath(path))
     mode = owner = None
-    try:
-        st = os.stat(path)
-    except FileNotFoundError:
-        pass
-    else:
+    for source in (like, path):
+        if source is None:
+            continue
+        try:
+            st = os.stat(source)
+        except OSError:
+            continue
         mode, owner = stat.S_IMODE(st.st_mode), (st.st_uid, st.st_gid)
+        break
     if mode is None:  # new file: what open(path, "w") would have given it
         umask = os.umask(0)
         os.umask(umask)
@@ -354,6 +361,8 @@ class PaperTrader:
         # Set by _load when state.json was missing or unusable and the
         # previous copy was loaded instead: the text of the warning.
         self.ledger_recovery: Optional[str] = None
+        # ticker -> date of the last "SELL not sent: ledger on hold" alert.
+        self._hold_alerted: Dict[str, str] = {}
 
         self._load()
 
@@ -398,6 +407,44 @@ class PaperTrader:
             self._notify_cb(f"[kabu-trader] {subject}", f"⚠️ {message}", force_email=True)
         except Exception as e:
             print(f"Live-order alert could not be sent: {e}")
+
+    @property
+    def orders_on_hold(self) -> bool:
+        """True while a live ledger that was loaded from its previous copy has
+        not been confirmed by a human.
+
+        That copy is one save older, and the save that is missing may be the
+        one that recorded an order: a working SELL would be sent a second
+        time (the broker still holds the shares, so the quantity clamp does
+        not stop it), a filled BUY would be bought again and its first lot
+        left without a stop. So nothing is sent, and nothing is saved either:
+        writing the unconfirmed ledger to state.json would make the next
+        start look clean. Putting a checked state.json in place and
+        restarting ends the hold.
+        """
+        return self.ledger_recovery is not None and self.live_broker is not None
+
+    def _held_back(self, side: str, ticker: str, reason: str = "",
+                   timestamp: str = "") -> bool:
+        """True (and say why) if the order must wait for the ledger to be
+        confirmed. A held-back exit alerts once per ticker per day."""
+        if not self.orders_on_hold:
+            return False
+        what = f"{side} {ticker}" + (f" ({reason})" if reason else "")
+        print(f"Live {what} not sent: the ledger was loaded from its previous "
+              f"copy and is not confirmed yet")
+        if side == "SELL":
+            today = timestamp[:10]
+            if self._hold_alerted.get(ticker) != today:
+                self._hold_alerted[ticker] = today
+                self._alert_live(
+                    f"Live SELL held back, ledger not confirmed: {ticker}",
+                    f"{reason} SELL for {ticker} was NOT sent: {STATE_FILE} was "
+                    f"missing or damaged at start and the ledger in use is its "
+                    f"previous copy. No order goes out until a checked "
+                    f"{STATE_FILE} is in place and the monitor is restarted. "
+                    f"(No repeat of this alert for {ticker} today.)")
+        return True
 
     def _state_path(self) -> Path:
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -484,9 +531,15 @@ class PaperTrader:
         self.ledger_recovery = (
             f"{what}. Loaded the previous copy {prev.name} instead: it is one "
             f"save older, so the last trade, working order or high-water mark "
-            f"may be missing. Compare positions and cash with the broker before "
-            f"the next session."
+            f"may be missing."
         )
+        if self.live_broker is not None:
+            self.ledger_recovery += (
+                f" NO ORDERS ARE SENT, stops included, and nothing is saved "
+                f"until this is resolved: compare positions and working orders "
+                f"with the broker (cli commands `reconcile` and `broker`), put "
+                f"the checked ledger in place as {path.name} (the previous "
+                f"copy, if it matches) and restart the monitor.")
         if problem is None:
             self.ledger_recovery += (
                 f" If a new, empty ledger was intended, remove {prev.name} too.")
@@ -507,11 +560,11 @@ class PaperTrader:
             return
         try:
             if fields is not None:
-                _atomic_write(self._previous_path(), raw)
+                _atomic_write(self._previous_path(), raw, like=path)
             else:
                 aside = path.with_name(
                     f"{path.name}.corrupt-{datetime.now().strftime('%Y%m%d-%H%M%S')}")
-                _atomic_write(aside, raw)
+                _atomic_write(aside, raw, like=path)
                 print(f"Ledger: {path} {problem}; kept as {aside.name}, "
                       f"{PREVIOUS_STATE_FILE} left as it was")
         except OSError as e:
@@ -527,7 +580,11 @@ class PaperTrader:
         high-water mark moved by an exit check is saved by whichever call
         comes next. A file someone else replaced since our last write is
         overwritten, as before.
+
+        Nothing is written while orders are on hold (see orders_on_hold).
         """
+        if self.orders_on_hold:
+            return
         state = {
             "initial_capital": self.initial_capital,
             "cash": self.cash,
@@ -822,7 +879,16 @@ class PaperTrader:
         # ledger state too. It used to reach the disk only with the next
         # signal or snapshot, so a restart in between armed the trailing stop
         # from a stale, lower high. _save skips the write when nothing moved.
-        self._save()
+        try:
+            self._save()
+        except OSError as e:
+            if actions:
+                raise
+            # Nothing was sold: before this save existed, nothing here could
+            # fail, and the fast-stop loop does not catch exceptions. The
+            # high stays in memory and goes out with the next save.
+            print(f"Ledger: could not save after the exit check ({e}); "
+                  f"the next save retries")
 
         return actions
 
@@ -897,6 +963,8 @@ class PaperTrader:
         unfilled remainder is tracked in pending_orders and booked by
         poll_pending_orders when it fills.
         """
+        if self._held_back("BUY", ticker):
+            return None
         if ticker in self.pending_orders:
             order = self.pending_orders[ticker]
             print(f"BUY {ticker} not sent: {order.get('side')} order "
@@ -1057,6 +1125,8 @@ class PaperTrader:
         """
         pos = self.positions.get(ticker)
         if not pos:
+            return None
+        if self._held_back("SELL", ticker, reason, timestamp):
             return None
         order = self.pending_orders.get(ticker)
         if order is not None:
@@ -1702,7 +1772,7 @@ class PaperTrader:
             except FileNotFoundError:
                 continue
             dst = src.with_name(f"{name}.{label}-{stamp}")
-            _atomic_write(dst, data)
+            _atomic_write(dst, data, like=src)
             copies.append(dst)
         return copies
 

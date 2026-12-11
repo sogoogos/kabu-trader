@@ -64,9 +64,9 @@ class _CountWrites:
         self.names = []
         real = paper_trader._atomic_write
 
-        def counting(path, data):
+        def counting(path, data, **kw):
             self.names.append(Path(path).name)
-            return real(path, data)
+            return real(path, data, **kw)
 
         self._patch = mock.patch.object(paper_trader, "_atomic_write", counting)
         self._patch.start()
@@ -177,6 +177,30 @@ class AtomicWriteTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(target.stat().st_mode),
                              stat.S_IMODE(plain.stat().st_mode))
 
+    def test_copies_of_the_ledger_get_the_mode_of_the_ledger(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = _ledger_with_position(tmp)
+            main = Path(tmp) / "state.json"
+            os.chmod(main, 0o600)
+            os.chmod(Path(tmp) / "trades.csv", 0o640)
+            t.take_daily_snapshot({"7203.T": 1010.0}, TS)          # -> .prev
+            copies = t.backup_ledger("before-reset")
+            main.write_bytes(b"{ damaged")
+            t.take_daily_snapshot({"7203.T": 1020.0}, TS)          # -> .corrupt-*
+            modes = {n: stat.S_IMODE((Path(tmp) / n).stat().st_mode) for n in _files(tmp)}
+            aside = [n for n in modes if n.startswith("state.json.corrupt-")]
+            self.assertEqual(len(aside), 1)
+            self.assertEqual(len(copies), 2)
+            for name in ["state.json", "state.json.prev", aside[0],
+                         copies[0].name]:
+                self.assertEqual(modes[name], 0o600, name)
+            self.assertEqual(modes[copies[1].name], 0o640)         # trades.csv copy
+            # and a later change of the ledger's mode reaches the copy
+            os.chmod(main, 0o640)
+            t.take_daily_snapshot({"7203.T": 1030.0}, TS)
+            self.assertEqual(
+                stat.S_IMODE((Path(tmp) / "state.json.prev").stat().st_mode), 0o640)
+
     def test_a_symlink_keeps_pointing_at_the_file_that_was_replaced(self):
         with tempfile.TemporaryDirectory() as tmp:
             real_dir = Path(tmp) / "real"
@@ -280,6 +304,28 @@ class SaveOnlyWhenChangedTests(unittest.TestCase):
             sold = restarted.check_stop_loss_take_profit({"7203.T": 1045.0}, TS)
             self.assertEqual([a["reason"] for a in sold], ["trailing_stop"])
 
+    def test_a_failed_save_after_an_exit_check_that_sold_nothing_is_not_fatal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = _ledger_with_position(tmp)
+            full = OSError(28, "No space left on device")
+            with mock.patch.object(paper_trader, "_atomic_write", side_effect=full):
+                # a new high and nothing to sell: this call saved nothing
+                # before, so it must not start failing now
+                self.assertEqual(t.check_stop_loss_take_profit({"7203.T": 1040.0}, TS), [])
+            self.assertEqual(t.positions["7203.T"].high_water_mark, 1040.0)
+            self.assertEqual(_trader(tmp).positions["7203.T"].high_water_mark, 1000.0)
+            t._save()            # the disk is back: the next save carries it
+            self.assertEqual(_trader(tmp).positions["7203.T"].high_water_mark, 1040.0)
+
+    def test_a_failed_save_after_a_sale_still_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = _ledger_with_position(tmp)
+            full = OSError(28, "No space left on device")
+            with mock.patch.object(paper_trader, "_atomic_write", side_effect=full):
+                with self.assertRaises(OSError):
+                    t.check_stop_loss_take_profit({"7203.T": 900.0}, TS)   # stop-loss
+            self.assertNotIn("7203.T", t.positions)      # sold in memory
+
     def test_an_exit_check_that_changes_nothing_writes_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
             t = _ledger_with_position(tmp)
@@ -371,6 +417,8 @@ class LoadFallbackTests(unittest.TestCase):
             self.assertEqual(t.daily_snapshots, [])       # one save older
             self.assertIn("is not a usable ledger", t.ledger_recovery)
             self.assertNotIn("empty ledger was intended", t.ledger_recovery)
+            self.assertNotIn("NO ORDERS", t.ledger_recovery)   # no broker here
+            self.assertFalse(t.orders_on_hold)
             self._assert_recovered(tmp, notify, "is not a usable ledger")
             # loading changed nothing on disk
             self.assertEqual(_files(tmp), ["state.json", "state.json.prev", "trades.csv"])
@@ -506,14 +554,248 @@ class LoadFallbackTests(unittest.TestCase):
             t = _ledger_with_position(tmp)
             real = paper_trader._atomic_write
 
-            def failing(path, data):
+            def failing(path, data, **kw):
                 if Path(path).name == "state.json.prev":
                     raise OSError(28, "No space left on device")
-                return real(path, data)
+                return real(path, data, **kw)
 
             with mock.patch.object(paper_trader, "_atomic_write", failing):
                 t.take_daily_snapshot({"7203.T": 1010.0}, TS)
             self.assertEqual(len(_trader(tmp).daily_snapshots), 1)
+
+
+class _Broker:
+    """Fake live broker that records every call that reaches it."""
+
+    readonly = False
+
+    def __init__(self, held=None, reply=None):
+        self.held = dict(held or {})
+        self.reply = reply or {"order_id": "1", "status": "Filled",
+                               "filled_shares": 100, "avg_fill_price": 1000.0}
+        self.calls = []
+
+    def place_order(self, ticker, side, shares, order_type="MKT", limit_price=None):
+        self.calls.append(("place_order", side, ticker, shares))
+        return dict(self.reply, ticker=ticker, side=side, shares=shares)
+
+    def cancel_order(self, order_id):
+        self.calls.append(("cancel_order", order_id))
+        return True
+
+    def get_positions(self, fresh=False):
+        self.calls.append(("get_positions",))
+        return [{"ticker": t, "shares": s, "avg_cost": 0.0} for t, s in self.held.items()]
+
+    def get_position_shares(self, ticker, fresh=True):
+        self.calls.append(("get_position_shares", ticker))
+        return self.held.get(ticker, 0)
+
+    def get_order_status(self, order_id):
+        self.calls.append(("get_order_status", order_id))
+        return dict(self.reply)
+
+    def get_account_summary(self):
+        return {}
+
+    def orders(self):
+        return [c[1:] for c in self.calls if c[0] == "place_order"]
+
+
+LIVE_CFG = {**CFG, "position_size_pct": 0.1, "live_buy_price_buffer_pct": 0.0}
+
+
+class LiveLedgerOnHoldTests(unittest.TestCase):
+    """A live ledger that came from its previous copy sends nothing.
+
+    The copy is one save older, and the missing save may be the one that
+    recorded an order. Both cases below sent the order twice before the hold.
+    """
+
+    def _live(self, tmp, broker, alerts):
+        def notify(subject, message, force_email=False):
+            alerts.append(subject)
+            return True
+        return PaperTrader(LIVE_CFG, state_dir=Path(tmp), live_broker=broker,
+                           notify=notify, order_gate=lambda side: None)
+
+    def _seed(self, tmp, positions):
+        state = {"initial_capital": 1000000, "cash": 900000, "positions": positions,
+                 "trade_log": [], "daily_snapshots": [], "last_exit": {},
+                 "pending_orders": {}}
+        (Path(tmp) / "state.json").write_text(
+            json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    HELD = {"7203.T": {"ticker": "7203.T", "name": "Toyota", "entry_price": 1000.0,
+                       "shares": 100, "entry_date": "2026-12-01 09:05:00",
+                       "signal_score": 8, "reasons": ["r"]}}
+
+    def _working_sell_then_damage(self, tmp):
+        """Stop-loss SELL accepted but unfilled, recorded in state.json; then
+        state.json is damaged. state.json.prev predates the SELL."""
+        self._seed(tmp, self.HELD)
+        broker = _Broker(held={"7203.T": 100},
+                         reply={"order_id": "7", "status": "Submitted",
+                                "filled_shares": 0, "avg_fill_price": 0.0})
+        t = self._live(tmp, broker, [])
+        t.take_daily_snapshot({"7203.T": 1000.0}, TS)       # a normal running save
+        self.assertEqual(t.check_stop_loss_take_profit({"7203.T": 940.0}, TS), [])
+        saved = json.loads((Path(tmp) / "state.json").read_text(encoding="utf-8"))
+        self.assertIn("7203.T", saved["pending_orders"])
+        self.assertEqual(broker.orders(), [("SELL", "7203.T", 100)])
+        (Path(tmp) / "state.json").write_bytes(b'{"cash": 12')
+        return broker
+
+    def test_a_working_sell_missing_from_the_copy_is_not_sent_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            broker = self._working_sell_then_damage(tmp)
+            alerts = []
+            restarted = self._live(tmp, broker, alerts)
+            self.assertTrue(restarted.orders_on_hold)
+            self.assertEqual(restarted.pending_orders, {})    # the copy predates it
+            self.assertIn("NO ORDERS ARE SENT", restarted.ledger_recovery)
+            self.assertIn("`reconcile` and `broker`", restarted.ledger_recovery)
+            self.assertEqual(len(alerts), 1)
+            broker.calls.clear()
+            for minute in range(5):                           # the stop stays due
+                self.assertEqual(restarted.check_stop_loss_take_profit(
+                    {"7203.T": 930.0}, f"2026-12-10 10:0{minute}:00"), [])
+            self.assertEqual(broker.calls, [])                # not even a query
+            self.assertEqual(len(alerts), 2)                  # start + one per ticker per day
+            self.assertIn("held back", alerts[1])
+            self.assertIn("7203.T", alerts[1])
+            restarted.check_stop_loss_take_profit({"7203.T": 930.0}, "2026-12-11 09:00:00")
+            self.assertEqual(len(alerts), 3)                  # next day: once more
+
+    def test_a_filled_buy_missing_from_the_copy_is_not_bought_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._seed(tmp, {})
+            broker = _Broker()
+            t = self._live(tmp, broker, [])
+            t.take_daily_snapshot({}, TS)
+            bought = t.process_signal("6758.T", "Sony", "STRONG_BUY", 8, 1000.0, ["r"], TS)
+            self.assertEqual(bought["shares"], 100)
+            broker.held["6758.T"] = 100
+            (Path(tmp) / "state.json").write_bytes(b"")
+            alerts = []
+            restarted = self._live(tmp, broker, alerts)
+            self.assertEqual(restarted.positions, {})         # the copy predates the BUY
+            broker.calls.clear()
+            for _ in range(3):
+                self.assertIsNone(restarted.process_signal(
+                    "6758.T", "Sony", "STRONG_BUY", 8, 1000.0, ["r"], TS))
+                self.assertIsNone(restarted.process_signal(
+                    "9984.T", "SoftBank", "STRONG_BUY", 8, 1000.0, ["r"], TS))
+            self.assertEqual(broker.calls, [])
+            self.assertEqual(len(alerts), 1)                  # BUYs held back quietly
+
+    def test_a_working_buy_in_the_copy_is_not_cancelled_on_hold(self):
+        # A stop on a partly filled position normally cancels the rest of the
+        # BUY first. On hold that cancel must not go out either.
+        with tempfile.TemporaryDirectory() as tmp:
+            self._seed(tmp, {})
+            broker = _Broker(reply={"order_id": "4", "status": "Submitted",
+                                    "filled_shares": 100, "avg_fill_price": 500.0})
+            t = self._live(tmp, broker, [])
+            t.take_daily_snapshot({}, TS)
+            t.process_signal("6758.T", "Sony", "STRONG_BUY", 8, 500.0, ["r"], TS)
+            self.assertEqual(broker.orders(), [("BUY", "6758.T", 200)])
+            self.assertEqual(t.positions["6758.T"].shares, 100)       # half filled
+            self.assertEqual(t.pending_orders["6758.T"]["order_id"], "4")
+            t.take_daily_snapshot({"6758.T": 500.0}, TS)    # the copy now tracks it
+            broker.held["6758.T"] = 100
+            (Path(tmp) / "state.json").write_bytes(b"{")
+
+            restarted = self._live(tmp, broker, [])
+            self.assertTrue(restarted.orders_on_hold)
+            self.assertEqual(restarted.pending_orders["6758.T"]["side"], "BUY")
+            broker.calls.clear()
+            self.assertEqual(
+                restarted.check_stop_loss_take_profit({"6758.T": 450.0}, TS), [])
+            self.assertEqual(broker.calls, [])              # no cancel, no SELL
+            self.assertNotIn("cancel_requested_at", restarted.pending_orders["6758.T"])
+
+            # the same stop with the ledger confirmed: the cancel does go out
+            (Path(tmp) / "state.json").write_bytes(
+                (Path(tmp) / "state.json.prev").read_bytes())
+            confirmed = self._live(tmp, broker, [])
+            self.assertFalse(confirmed.orders_on_hold)
+            broker.calls.clear()
+            with mock.patch.object(paper_trader.time, "sleep"):
+                confirmed.check_stop_loss_take_profit({"6758.T": 450.0}, TS)
+            self.assertIn(("cancel_order", "4"), broker.calls)
+
+    def test_nothing_is_saved_on_hold_so_a_restart_is_still_on_hold(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            broker = self._working_sell_then_damage(tmp)
+            before = {n: (Path(tmp) / n).read_bytes() for n in _files(tmp)}
+            restarted = self._live(tmp, broker, [])
+            restarted.take_daily_snapshot({"7203.T": 930.0}, TS)
+            restarted.check_stop_loss_take_profit({"7203.T": 1100.0}, TS)   # new high
+            restarted._save()
+            self.assertEqual({n: (Path(tmp) / n).read_bytes() for n in _files(tmp)}, before)
+            alerts = []
+            again = self._live(tmp, broker, alerts)
+            self.assertTrue(again.orders_on_hold)
+            self.assertEqual(len(alerts), 1)
+
+    def test_a_checked_state_json_put_in_place_ends_the_hold(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            broker = self._working_sell_then_damage(tmp)
+            self.assertTrue(self._live(tmp, broker, []).orders_on_hold)
+            # the operator finds the working SELL at the broker, cancels it,
+            # and puts the previous copy in place
+            main, prev = Path(tmp) / "state.json", Path(tmp) / "state.json.prev"
+            main.write_bytes(prev.read_bytes())
+            broker.reply = {"order_id": "9", "status": "Filled", "filled_shares": 100,
+                            "avg_fill_price": 930.0}
+            alerts = []
+            restarted = self._live(tmp, broker, alerts)
+            self.assertFalse(restarted.orders_on_hold)
+            self.assertIsNone(restarted.ledger_recovery)
+            self.assertEqual(alerts, [])
+            broker.calls.clear()
+            sold = restarted.check_stop_loss_take_profit({"7203.T": 930.0}, TS)
+            self.assertEqual([a["reason"] for a in sold], ["stop_loss"])
+            self.assertEqual(broker.orders(), [("SELL", "7203.T", 100)])
+            self.assertNotIn("7203.T", _trader(tmp).positions)       # and saved
+
+    def test_a_missing_state_json_puts_a_live_ledger_on_hold_too(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            broker = self._working_sell_then_damage(tmp)
+            (Path(tmp) / "state.json").unlink()
+            restarted = self._live(tmp, broker, [])
+            self.assertTrue(restarted.orders_on_hold)
+            broker.calls.clear()
+            restarted.check_stop_loss_take_profit({"7203.T": 930.0}, TS)
+            self.assertEqual(broker.calls, [])
+
+    def test_a_live_ledger_that_loads_normally_is_not_on_hold(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._seed(tmp, self.HELD)
+            broker = _Broker(held={"7203.T": 100},
+                             reply={"order_id": "7", "status": "Filled",
+                                    "filled_shares": 100, "avg_fill_price": 940.0})
+            alerts = []
+            t = self._live(tmp, broker, alerts)
+            self.assertFalse(t.orders_on_hold)
+            sold = t.check_stop_loss_take_profit({"7203.T": 940.0}, TS)
+            self.assertEqual([a["reason"] for a in sold], ["stop_loss"])
+            self.assertEqual(broker.orders(), [("SELL", "7203.T", 100)])
+            self.assertEqual(alerts, [])
+
+    def test_without_a_broker_a_fallback_trades_and_saves_as_a_paper_ledger_does(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._seed(tmp, self.HELD)
+            t = _trader(tmp)
+            t.take_daily_snapshot({"7203.T": 1000.0}, TS)
+            (Path(tmp) / "state.json").write_bytes(b"{")
+            restarted = _trader(tmp)
+            self.assertIsNotNone(restarted.ledger_recovery)
+            self.assertFalse(restarted.orders_on_hold)
+            sold = restarted.check_stop_loss_take_profit({"7203.T": 940.0}, TS)
+            self.assertEqual([a["reason"] for a in sold], ["stop_loss"])
+            self.assertNotIn("7203.T", _trader(tmp).positions)       # saved, repaired
 
 
 class ResetTests(unittest.TestCase):
@@ -568,7 +850,7 @@ class ResetTests(unittest.TestCase):
             for confirmed in (False, True):
                 code, out = self._reset(tmp, config, confirmed=confirmed)
                 self.assertEqual(code, 1)
-                self.assertIn("live account", out)
+                self.assertIn("may trade a live account", out)
             self.assertEqual((Path(tmp) / "state.json").read_bytes(), before)
             self.assertEqual(_files(tmp), ["state.json", "trades.csv"])
 
@@ -582,11 +864,29 @@ class ResetTests(unittest.TestCase):
             self.assertEqual(self._reset(tmp, config, confirmed=True)[0], 0)
             self.assertEqual(_trader(tmp).positions, {})
 
-    def test_paper_defaults_to_true_when_the_key_is_missing(self):
+    def test_a_broker_config_that_does_not_say_paper_true_is_never_reset(self):
+        # Elsewhere a missing broker.paper reads as paper. For a command that
+        # erases the ledger, a live config that merely omits the key must not
+        # pass as paper.
+        for label, broker in (("key missing", {"enabled": True}),
+                              ("null", {"enabled": True, "paper": None}),
+                              ("the string 'true'", {"enabled": True, "paper": "true"}),
+                              ("zero", {"enabled": True, "paper": 0})):
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
+                _ledger_with_position(tmp)
+                before = (Path(tmp) / "state.json").read_bytes()
+                config = {"market": {"state_dir": tmp}, "backtest": CFG,
+                          "broker": broker}
+                code, out = self._reset(tmp, config, confirmed=True)
+                self.assertEqual(code, 1)
+                self.assertIn("broker.paper is not true", out)
+                self.assertEqual((Path(tmp) / "state.json").read_bytes(), before)
+
+    def test_a_disabled_broker_section_does_not_block_the_reset(self):
         with tempfile.TemporaryDirectory() as tmp:
             _ledger_with_position(tmp)
             config = {"market": {"state_dir": tmp}, "backtest": CFG,
-                      "broker": {"enabled": True}}
+                      "broker": {"enabled": False, "paper": False}}
             self.assertEqual(self._reset(tmp, config, confirmed=True)[0], 0)
 
     def test_the_command_line_needs_both_flags(self):
