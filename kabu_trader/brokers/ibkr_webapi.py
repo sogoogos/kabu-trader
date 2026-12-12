@@ -106,8 +106,18 @@ class IBKRWebAPIBroker:
             if self._client is not None:
                 return
             from ibind import IbkrClient
-            client = IbkrClient(use_oauth=True)
+            from ibind.oauth.oauth1a import OAuth1aConfig
+            # ibind would initialise the brokerage session inside the
+            # constructor, after it has started the keep-alive thread: a
+            # failure there raised out of the constructor and left that
+            # thread running on a client nobody holds. The same request is
+            # made as the first thing below instead, where the thread can
+            # be stopped. The requests and their order are what they were.
+            client = IbkrClient(
+                use_oauth=True,
+                oauth_config=OAuth1aConfig(init_brokerage_session=False))
             try:
+                client.initialize_brokerage_session()
                 # LST is fetched on construction, but the brokerage (iserver)
                 # session is NOT established immediately: the first
                 # initialize_brokerage_session() returns established=False and

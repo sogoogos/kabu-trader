@@ -48,7 +48,9 @@ class DroppedClientTests(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
         self.fake_ibind = mock.MagicMock()
-        p = mock.patch.dict(sys.modules, {"ibind": self.fake_ibind})
+        p = mock.patch.dict(sys.modules, {
+            "ibind": self.fake_ibind, "ibind.oauth": self.fake_ibind.oauth,
+            "ibind.oauth.oauth1a": self.fake_ibind.oauth.oauth1a})
         p.start()
         self.addCleanup(p.stop)
 
@@ -180,6 +182,40 @@ class DroppedClientTests(unittest.TestCase):
         self.assertIsNone(b._client)
         client.stop_tickler.assert_called_once_with(STOP_TIMEOUT)
 
+    def test_the_constructor_is_told_not_to_initialise_the_session(self):
+        # ibind does that after starting its thread; a failure there would
+        # leave the thread on a client the adapter never gets.
+        client = _client()
+        self.fake_ibind.IbkrClient.return_value = client
+        b = self._broker(None)
+        b.connect()
+        config = self.fake_ibind.oauth.oauth1a.OAuth1aConfig
+        config.assert_called_once_with(init_brokerage_session=False)
+        self.fake_ibind.IbkrClient.assert_called_once_with(
+            use_oauth=True, oauth_config=config.return_value)
+
+    def test_the_session_is_initialised_first_as_the_constructor_did(self):
+        # The same requests in the same order as with ibind's own init:
+        # init, then status, then (established) the accounts prime.
+        client = _client()
+        self.fake_ibind.IbkrClient.return_value = client
+        b = self._broker(None)
+        b.connect()
+        names = [c[0] for c in client.mock_calls if not c[0].startswith("_")]
+        self.assertEqual(names[:3], ["initialize_brokerage_session", "authentication_status",
+                                     "receive_brokerage_accounts"])
+        client.initialize_brokerage_session.assert_called_once_with()
+
+    def test_a_session_init_that_raises_stops_the_tickler(self):
+        client = _client(established=False)
+        client.initialize_brokerage_session.side_effect = TimeoutError("ssodh/init")
+        self.fake_ibind.IbkrClient.return_value = client
+        b = self._broker(None)
+        with self.assertRaises(TimeoutError):
+            b.connect()
+        self.assertIsNone(b._client)
+        client.stop_tickler.assert_called_once_with(STOP_TIMEOUT)
+
     def test_a_client_that_cannot_be_built_leaves_nothing_to_stop(self):
         self.fake_ibind.IbkrClient.side_effect = RuntimeError("no OAuth config")
         b = self._broker(None)
@@ -207,8 +243,13 @@ class RealClientThreadTests(unittest.TestCase):
         from ibind.client.ibkr_client import IbkrClient
         import ibind.oauth.oauth1a as oauth1a
 
-        self.state = {"established": True, "tickle_ok": True}
+        self.state = {"established": True, "tickle_ok": True, "init_ok": True}
         state = self.state
+
+        def init_session(client, *a, **k):
+            if not state["init_ok"]:
+                raise TimeoutError("ssodh/init timed out (stub)")
+            return types.SimpleNamespace(data={})
 
         def live_session_token(client):
             client.live_session_token = "x"
@@ -227,7 +268,7 @@ class RealClientThreadTests(unittest.TestCase):
             (IbkrClient, "generate_live_session_token", live_session_token),
             # No signal / atexit handler per client in the test process.
             (IbkrClient, "register_shutdown_handler", lambda self: None),
-            (IbkrClient, "initialize_brokerage_session", lambda self, *a, **k: answer(data={})),
+            (IbkrClient, "initialize_brokerage_session", init_session),
             (IbkrClient, "authentication_status",
              lambda self: answer(data={"established": state["established"]})),
             (IbkrClient, "tickle", tickle),
@@ -281,6 +322,20 @@ class RealClientThreadTests(unittest.TestCase):
             self.assertIn("not established", why)
         self.assertEqual(self.running(0), 0)
         # And the adapter still connects once the session can be established.
+        self.state["established"] = True
+        self.assertIs(self.broker.is_healthy()[0], True)
+        self.assertEqual(self.running(1), 1)
+
+    def test_a_session_init_that_raises_leaves_no_tickler(self):
+        # Inside ibind's constructor this came after the thread was started.
+        self.state["established"] = False
+        self.state["init_ok"] = False
+        for _ in range(10):
+            ok, why = self.broker.is_healthy()
+            self.assertIs(ok, False)
+            self.assertIn("ssodh/init timed out", why)
+        self.assertEqual(self.running(0), 0)
+        self.state["init_ok"] = True
         self.state["established"] = True
         self.assertIs(self.broker.is_healthy()[0], True)
         self.assertEqual(self.running(1), 1)
