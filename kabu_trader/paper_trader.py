@@ -16,6 +16,7 @@ import os
 import stat
 import tempfile
 import time
+import traceback
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -208,6 +209,13 @@ _CANCEL_CONFIRM_INTERVAL = 0.5
 # as ended is checked against the broker's order list; after this many polls
 # in a row where neither the status nor the list can be read, tracking stops.
 _PAST_DAY_CHECK_LIMIT = 3
+# A SELL that fails again more than this many minutes (or the alert repeat
+# interval, if longer) after its previous failure counts as a new failure
+# (see _alert_sell_failure). Exit checks run about once a minute.
+_SELL_FAILURE_STREAK_GAP_MIN = 15
+# While saving keeps failing, the "ledger could not be saved" alert goes out
+# at most this often (seconds).
+_SAVE_ALERT_REPEAT_S = 3600
 
 
 def _broker_status_ok(status: str) -> bool:
@@ -332,6 +340,22 @@ class PaperTrader:
         # in the TSE lunch break legitimately waits up to an hour for the
         # afternoon auction. 0 disables the alert.
         self.pending_order_alert_minutes = config.get("pending_order_alert_minutes", 60)
+        # While a live SELL keeps failing it is retried on every exit check
+        # (about once a minute) and each failure used to raise an alert on
+        # LINE and email: a stop the broker refused for an hour was 60 alerts,
+        # a third of LINE's monthly quota. Now the first failure alerts and
+        # the alert repeats this many minutes apart while it goes on. 0 alerts
+        # on every failure, as before.
+        try:
+            self.sell_failure_alert_repeat_minutes = max(0.0, float(
+                config.get("sell_failure_alert_repeat_minutes", 30)))
+        except (TypeError, ValueError):
+            # null or text in the config: the default, not "every failure".
+            self.sell_failure_alert_repeat_minutes = 30.0
+        # ticker -> {"since", "alerted_at", "last_at", "failures",
+        # "unreported", "kinds"} for a live SELL that keeps failing (see
+        # _alert_sell_failure). In memory: a restart alerts once more.
+        self._sell_failing: Dict[str, dict] = {}
         # ticker -> date of the last "SELL blocked: not held at broker" alert
         # (one per ticker per day; in-memory, so a restart may repeat it once).
         self._not_held_alerted: Dict[str, str] = {}
@@ -371,6 +395,20 @@ class PaperTrader:
         self._saved_state: Optional[bytes] = None
         self._saved_signature: Optional[tuple] = None
         self._saved_csv: Optional[bytes] = None
+        # True from a save that failed (disk full, read-only filesystem, a
+        # value that cannot be written) until the next one that works. The
+        # monitor loop now survives such
+        # a failure, so the ledger in memory runs ahead of the one on disk
+        # and a restart would lose what happened since. While this is set no
+        # new position is opened; exits go on.
+        self.save_failing: bool = False
+        # For the alert about it (see _save_soft): failed saves in the
+        # current spell and since when, time of the last alert, and whether
+        # this spell was alerted (then its end is announced too).
+        self._save_failures = 0
+        self._save_failing_since = ""
+        self._save_alert_at: Optional[float] = None
+        self._save_spell_alerted = False
         # Set by _load when state.json was missing or unusable and the
         # previous copy was loaded instead: the text of the warning.
         self.ledger_recovery: Optional[str] = None
@@ -398,6 +436,93 @@ class PaperTrader:
             self._notify_cb(subject, message, force_email=True)
         except Exception as e:
             print(f"Order-failure alert could not be sent: {e}")
+
+    def _report_sell_error(self, ticker: str, reason: str, exc: BaseException,
+                           timestamp: str) -> None:
+        """An exit for `ticker` raised. Log it with its traceback and alert,
+        limited like any other failing SELL. Never raises."""
+        try:
+            print(f"SELL {ticker} ({reason}) raised {type(exc).__name__}: {exc}")
+            print("".join(traceback.format_exception(
+                type(exc), exc, exc.__traceback__)).rstrip())
+            self._alert_sell_failure(
+                ticker, reason, "error",
+                f"an unexpected error ({type(exc).__name__}: {exc}). If an "
+                f"order was sent before the error it is not tracked: check "
+                f"the broker's orders. The traceback is in the container log",
+                timestamp)
+        except Exception as e:  # noqa: BLE001
+            print(f"SELL {ticker}: the error could not be reported ({e})")
+
+    def _alert_sell_failure(self, ticker: str, reason: str, kind: str,
+                            detail: str, timestamp: str,
+                            subject: Optional[str] = None) -> None:
+        """A live SELL for `ticker` did not go through. `kind` says how:
+        "positions" (the broker's positions could not be read, nothing
+        sent), "order" (the broker did not confirm the order, or refused
+        it), "ended" (accepted, then ended without filling) or "error" (the
+        exit raised). Alert on the first failure and then
+        every sell_failure_alert_repeat_minutes while it keeps failing.
+
+        Only the repetition of one kind is held back. A kind that is new in
+        the streak alerts at once: "positions unreadable" for five minutes
+        and then "no trading permission" are two things to know about, and
+        the second must not wait for the first one's interval.
+
+        The exit itself is not slowed down: it is retried on every check.
+        The streak ends when shares of the ticker are sold (_book_sell).
+        `subject` replaces the subject of a first alert.
+        """
+        what = f"{reason} SELL for {ticker}" if reason else f"SELL for {ticker}"
+        print(f"Live {what} failed: {detail}")
+        now = self._parse_timestamp(timestamp)
+        repeat = self.sell_failure_alert_repeat_minutes
+        streak = self._sell_failing.get(ticker)
+        if streak is not None and now is not None and streak["last_at"] is not None:
+            # The exit stopped being due for a while (the price came back, a
+            # night passed): what fails now is a new failure, not attempt
+            # number N of the old one.
+            idle = (now - streak["last_at"]).total_seconds() / 60
+            if idle > max(repeat, _SELL_FAILURE_STREAK_GAP_MIN):
+                streak = None
+        if streak is None:
+            streak = self._sell_failing[ticker] = {
+                "since": timestamp, "alerted_at": None, "last_at": None,
+                "failures": 0, "unreported": 0, "kinds": set()}
+        streak["failures"] += 1
+        streak["unreported"] += 1
+        streak["last_at"] = now
+        new_kind = kind not in streak["kinds"]
+        streak["kinds"].add(kind)
+        last = streak["alerted_at"]
+        if not new_kind and last is not None and now is not None:
+            minutes = (now - last).total_seconds() / 60
+            # A clock that went backwards (minutes < 0) alerts: silence must
+            # never be the result of a time we cannot make sense of.
+            if 0 <= minutes < repeat:
+                return
+        first = streak["failures"] == 1
+        if first:
+            subject = subject or f"Live SELL FAILED: {ticker}"
+            body = f"{what} failed: {detail}"
+        elif new_kind:
+            subject = f"Live SELL failing for a new reason: {ticker}"
+            body = (f"{what} is still failing, now for a different reason: "
+                    f"{detail}\n{streak['failures']} failed attempts since "
+                    f"{streak['since']}.")
+        else:
+            subject = (f"Live SELL still failing: {ticker} "
+                       f"({streak['failures']} attempts)")
+            body = (f"{what} is still failing: {streak['failures']} failed "
+                    f"attempts since {streak['since']}, {streak['unreported']} "
+                    f"since the last alert. Latest: {detail}")
+        body += ("\nThe position is kept; an exit that is still due is "
+                 "retried on every check (about once a minute).")
+        if repeat > 0:
+            body += f" Next alert in {repeat:g} min if it is still failing."
+        streak["alerted_at"] = now
+        streak["unreported"] = 0
+        self._alert_live(subject, body, echo=False)
 
     @property
     def broker_readonly(self) -> bool:
@@ -432,9 +557,10 @@ class PaperTrader:
             return True
         return False
 
-    def _alert_live(self, subject: str, message: str) -> None:
+    def _alert_live(self, subject: str, message: str, echo: bool = True) -> None:
         """LINE + email alert about a live order that needs a human look."""
-        print(message)
+        if echo:
+            print(message)
         if self._notify_cb is None:
             return
         try:
@@ -619,6 +745,66 @@ class PaperTrader:
         """
         if self.orders_on_hold:
             return
+        try:
+            self._write_ledger()
+        except Exception:
+            # Not only OSError: a ledger that cannot be serialized fails
+            # every save from here on just the same.
+            if not self.save_failing:
+                self._save_failing_since = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                self._save_failures = 0
+            self.save_failing = True
+            self._save_failures += 1
+            raise
+        if self.save_failing:
+            self.save_failing = False
+            print(f"Ledger: saved again after {self._save_failures} failed "
+                  f"save(s) since {self._save_failing_since}")
+            if self._save_spell_alerted:
+                self._save_spell_alerted = False
+                self._alert_live(
+                    "Ledger saved again",
+                    f"The ledger is on disk again, after {self._save_failures} "
+                    f"failed save(s) since {self._save_failing_since}. New "
+                    f"positions are allowed again.", echo=False)
+
+    def _save_soft(self) -> bool:
+        """Save where a failed save must not interrupt what is going on: an
+        order was just sent, a fill was booked, other exits are still to be
+        checked. True if the ledger is on disk.
+
+        A failure is not raised. It used to be, and the exception ended the
+        process; now that the monitor loop survives, raising here would only
+        cut the exit check short (three stops due and a full disk meant one
+        SELL a minute, none of them announced). Instead save_failing stays
+        set, which holds new BUYs, and an alert goes out: at once, and then
+        at most once an hour while saving keeps failing.
+        """
+        try:
+            self._save()
+            return True
+        except Exception as e:  # noqa: BLE001 - see above
+            why = f"{type(e).__name__}: {e}"
+            print(f"Ledger: save failed ({why}); kept in memory, the next save retries")
+            now = time.time()
+            last = self._save_alert_at
+            if last is None or not (0 <= now - last < _SAVE_ALERT_REPEAT_S):
+                self._save_alert_at = now
+                self._save_spell_alerted = True
+                self._alert_live(
+                    "Ledger could NOT be saved",
+                    f"The ledger could not be saved ({why}); {self._save_failures} "
+                    f"failed save(s) since {self._save_failing_since}. It is "
+                    f"complete in memory and the next save that works writes "
+                    f"it. Until then no new position is opened; exits go on. "
+                    f"Do NOT restart the monitor before the cause is fixed "
+                    f"(disk full? read-only filesystem?): a restart loads the "
+                    f"last saved ledger and loses every trade and working "
+                    f"order since. (At most one of these alerts an hour.)",
+                    echo=False)
+            return False
+
+    def _write_ledger(self):
         state = {
             "initial_capital": self.initial_capital,
             "cash": self.cash,
@@ -718,7 +904,7 @@ class PaperTrader:
         elif signal in ("STRONG_SELL", "SELL") and ticker in self.positions:
             action = self._sell(ticker, price, "signal", timestamp)
 
-        self._save()
+        self._save_soft()
         return action
 
     def _slots_used(self) -> int:
@@ -766,8 +952,8 @@ class PaperTrader:
           the realized loss buys a genuinely stronger edge.
         """
         # Don't sell a position to make room for a candidate the position cap
-        # will refuse to buy.
-        if self._lot_over_cap(price):
+        # will refuse to buy, or while _buy refuses everything (save_failing).
+        if self._lot_over_cap(price) or self.save_failing:
             return None
         now_dt = self._parse_timestamp(timestamp)
         worst = None
@@ -1059,7 +1245,14 @@ class PaperTrader:
                             )
 
         for ticker, price, reason in tickers_to_close:
-            action = self._sell(ticker, price, reason, timestamp)
+            try:
+                action = self._sell(ticker, price, reason, timestamp)
+            except Exception as e:  # noqa: BLE001
+                # One position's failure must not keep the exits behind it
+                # from going out, nor the ones already made from being
+                # announced: the caller gets `actions` only on return.
+                self._report_sell_error(ticker, reason, e, timestamp)
+                continue
             if action:
                 actions.append(action)
 
@@ -1067,16 +1260,9 @@ class PaperTrader:
         # ledger state too. It used to reach the disk only with the next
         # signal or snapshot, so a restart in between armed the trailing stop
         # from a stale, lower high. _save skips the write when nothing moved.
-        try:
-            self._save()
-        except OSError as e:
-            if actions:
-                raise
-            # Nothing was sold: before this save existed, nothing here could
-            # fail, and the fast-stop loop does not catch exceptions. The
-            # high stays in memory and goes out with the next save.
-            print(f"Ledger: could not save after the exit check ({e}); "
-                  f"the next save retries")
+        # A failed save is not raised (see _save_soft): the sales above
+        # happened, and the caller has to announce them.
+        self._save_soft()
 
         return actions
 
@@ -1153,6 +1339,16 @@ class PaperTrader:
         """
         if self._held_back("BUY", ticker):
             return None
+        if self.save_failing:
+            # Try again first, so that buying resumes with the first signal
+            # after the disk works again.
+            try:
+                self._save()
+            except Exception as e:  # noqa: BLE001 - whatever keeps it from saving
+                print(f"BUY {ticker} not sent: the ledger cannot be saved "
+                      f"({type(e).__name__}: {e}), and a position that is not "
+                      f"on disk is lost on a restart")
+                return None
         if ticker in self.pending_orders:
             order = self.pending_orders[ticker]
             print(f"BUY {ticker} not sent: {order.get('side')} order "
@@ -1341,7 +1537,17 @@ class PaperTrader:
             try:
                 held = self._broker_shares(ticker, want=pos.shares)
             except Exception as e:
-                print(f"Could not query broker positions before SELL {ticker}: {e}")
+                # An order that would not be sent anyway (read-only broker,
+                # market closed) has not failed: no alert for it.
+                if self._order_blocked("SELL", ticker):
+                    return None
+                # Not sent, and this used to be a log line only: a stop that
+                # was due stayed open for as long as the positions endpoint
+                # failed, and nobody was told.
+                self._alert_sell_failure(
+                    ticker, reason, "positions",
+                    f"the broker's positions could not be read, so no order "
+                    f"was sent ({type(e).__name__}: {e})", timestamp)
                 return None
             if held <= 0:
                 self._alert_not_held(ticker, pos.shares, reason, timestamp)
@@ -1361,16 +1567,20 @@ class PaperTrader:
                     ticker=ticker, side="SELL", shares=qty, order_type="MKT",
                 )
             except Exception as e:
-                print(f"Live SELL rejected for {ticker}: {e}")
-                self._alert_order_failure("SELL", ticker, str(e))
+                self._alert_sell_failure(
+                    ticker, reason, "order",
+                    f"the broker did not confirm the order "
+                    f"({type(e).__name__}: {e})",
+                    timestamp)
                 return None
             if not _broker_status_ok(order_result.get("status", "")):
                 status = order_result.get("status")
-                print(f"Live SELL {status} for {ticker} — local state not updated")
                 self._apply_live_order_result(
                     "SELL", ticker, qty, price, order_result, timestamp,
                     {"reason": reason})
-                self._alert_order_failure("SELL", ticker, f"status={status}")
+                self._alert_sell_failure(
+                    ticker, reason, "order",
+                    f"the broker answered status={status}", timestamp)
                 return None
             return self._apply_live_order_result(
                 "SELL", ticker, qty, price, order_result, timestamp,
@@ -1450,6 +1660,11 @@ class PaperTrader:
         shares = min(shares, pos.shares)
         proceeds = price * shares
         self.cash += proceeds - commission
+        # Shares were sold: whatever kept the SELL from going through is over.
+        streak = self._sell_failing.pop(ticker, None)
+        if streak:
+            print(f"Live SELL {ticker}: filled after {streak['failures']} "
+                  f"failed attempt(s) since {streak['since']}")
 
         pnl = (price - pos.entry_price) * shares
         pnl_pct = pos.pnl_pct(price)
@@ -1541,7 +1756,9 @@ class PaperTrader:
                       f"order ended (status={status}); booked the filled part only")
         # Save now: callers save only when a fill was booked, so a working
         # order left in memory was lost on a restart and the SELL re-sent.
-        self._save()
+        # Not raised if it fails: the order is at the broker either way, and
+        # the trade has to reach the caller.
+        self._save_soft()
         return trade
 
     def _book_fill(self, ticker: str, order: dict, cum_filled: int,
@@ -1595,7 +1812,7 @@ class PaperTrader:
             trades.extend(booked)
             changed |= order_changed
         if changed:
-            self._save()
+            self._save_soft()
         return trades
 
     def _poll_order(self, ticker: str, order: dict, timestamp: str):
@@ -1639,7 +1856,7 @@ class PaperTrader:
             return booked, True
         if status.lower() in _BROKER_TERMINAL_STATUSES:
             del self.pending_orders[ticker]
-            self._alert_ended_short(ticker, order, label, status)
+            self._alert_ended_short(ticker, order, label, status, timestamp)
             return booked, True
         if order["submitted_at"][:10] < timestamp[:10]:
             listed_trade, _ = self._resolve_past_day(ticker, order, label, status,
@@ -1665,18 +1882,25 @@ class PaperTrader:
         return self._book_fill(ticker, order, cum, cum_value, timestamp)
 
     def _alert_ended_short(self, ticker: str, order: dict, label: str,
-                           status: str) -> None:
+                           status: str, timestamp: str) -> None:
         if order["filled"] >= order["shares"]:
             return
         if order.get("cancel_requested_at"):
             print(f"{label} ended {status} after our cancel with "
                   f"{order['filled']}/{order['shares']} filled")
             return
-        self._alert_live(
-            f"Live {order['side']} order ended unfilled: {ticker}",
-            f"{label} ended {status} with {order['filled']}/"
-            f"{order['shares']} shares filled; the rest did not "
-            f"execute. The ledger holds what the broker filled.")
+        detail = (f"{label} ended {status} with {order['filled']}/"
+                  f"{order['shares']} shares filled; the rest did not "
+                  f"execute. The ledger holds what the broker filled.")
+        if order["side"] == "SELL":
+            # A SELL the broker accepts and then ends is sent again on the
+            # next check: the same once-a-minute alert as a refused one.
+            self._alert_sell_failure(
+                ticker, order.get("reason", ""), "ended", detail, timestamp,
+                subject=f"Live SELL order ended unfilled: {ticker}")
+            return
+        self._alert_live(f"Live {order['side']} order ended unfilled: {ticker}",
+                         detail)
 
     def _resolve_past_day(self, ticker: str, order: dict, label: str,
                           status: str, err, timestamp: str):
@@ -1720,7 +1944,7 @@ class PaperTrader:
                                           float(row.get("avg_fill_price") or 0),
                                           row_status, label, timestamp)
             del self.pending_orders[ticker]
-            self._alert_ended_short(ticker, order, label, row_status)
+            self._alert_ended_short(ticker, order, label, row_status, timestamp)
             return trade, True
         del self.pending_orders[ticker]
         self._alert_live(
@@ -1782,7 +2006,7 @@ class PaperTrader:
                 print(f"{reason} for {ticker}: could not cancel {label}: {e}")
                 if not order.get("cancel_alerted"):
                     order["cancel_alerted"] = True
-                    self._save()
+                    self._save_soft()
                     self._alert_live(
                         f"Live exit blocked by a working BUY: {ticker}",
                         f"{reason} SELL for {ticker} is held: {label} "
@@ -1793,13 +2017,13 @@ class PaperTrader:
             order["cancel_requested_at"] = timestamp
             print(f"{reason} for {ticker}: cancelling the unfilled rest of {label} "
                   f"({order['filled']}/{order['shares']} filled) before selling")
-            self._save()
+            self._save_soft()
         for attempt in range(_CANCEL_CONFIRM_POLLS):
             if attempt:
                 time.sleep(_CANCEL_CONFIRM_INTERVAL)
             _, changed = self._poll_order(ticker, order, timestamp)
             if changed:
-                self._save()
+                self._save_soft()
             if ticker not in self.pending_orders:
                 return True
         print(f"{reason} for {ticker}: cancel of {label} not confirmed yet; "
@@ -1901,7 +2125,7 @@ class PaperTrader:
             if latest_action_date != pos.last_adjusted_at:
                 pos.last_adjusted_at = latest_action_date
         if applied:
-            self._save()
+            self._save_soft()    # also called from inside the exit check
         return applied
 
     def take_daily_snapshot(self, prices: Dict[str, float], timestamp: str):
@@ -1928,7 +2152,7 @@ class PaperTrader:
         else:
             self.daily_snapshots.append(snapshot)
 
-        self._save()
+        self._save_soft()
 
     def get_summary(self, prices: Dict[str, float] = None) -> dict:
         """Get current portfolio summary."""

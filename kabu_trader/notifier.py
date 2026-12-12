@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import time
 from urllib.request import Request, urlopen
-from urllib.error import URLError, HTTPError
+from urllib.error import HTTPError
 
 
 LINE_API_URL = "https://api.line.me/v2/bot/message/push"
+# Seconds one push may take (connect, and each read). The monitor is a single
+# thread: without a limit, a connection that stalls stops the exit checks for
+# as long as it hangs.
+LINE_TIMEOUT_S = 10
 
 
 class LineNotifier:
@@ -20,6 +25,7 @@ class LineNotifier:
         self.paper_mode = False
         self.currency_symbol = currency_symbol
         self.market_name = market_name
+        self.timeout = config.get("timeout_seconds", LINE_TIMEOUT_S)
         if not self.enabled:
             return
 
@@ -40,8 +46,10 @@ class LineNotifier:
         self._rate_limited_until: float = 0.0
 
     def send(self, message: str) -> bool:
-        """Send a LINE message. Returns True on success.
+        """Send a LINE message. Returns True on success, False otherwise.
 
+        Never raises and never waits longer than the timeout: the caller is
+        the trading loop, and its email fallback only runs if this returns.
         Backs off silently when rate-limited so we don't burn cycles retrying.
         """
         if not self.enabled:
@@ -67,7 +75,7 @@ class LineNotifier:
         )
 
         try:
-            with urlopen(req) as resp:
+            with urlopen(req, timeout=self.timeout) as resp:
                 return resp.status == 200
         except HTTPError as e:
             if e.code == 429:
@@ -90,8 +98,13 @@ class LineNotifier:
             else:
                 print(f"LINE send failed: HTTP {e.code} {e.reason}")
             return False
-        except URLError as e:
-            print(f"LINE send failed: {e}")
+        except (OSError, http.client.HTTPException) as e:
+            # OSError covers URLError (refused, DNS, TLS), a timeout while
+            # connecting or reading, and a reset connection; HTTPException a
+            # reply that is cut off or not HTTP. Only URLError was caught
+            # before: a connection closed without a reply raised into the
+            # trading loop.
+            print(f"LINE send failed: {type(e).__name__}: {e}")
             return False
 
     def format_alert(self, alert: dict, name: str = "") -> str:

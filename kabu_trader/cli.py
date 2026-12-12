@@ -15,6 +15,7 @@ from rich.panel import Panel
 from .data_fetcher import DataFetcher
 from .strategy import SwingCompositeStrategy
 from .backtester import Backtester
+from .brokers import WEBAPI_TYPES as _WEBAPI_TYPES
 from .monitor import Monitor
 from .llm_sentiment import LLMSentimentAnalyzer
 
@@ -296,8 +297,6 @@ def cmd_broker(args):
         broker.disconnect()
 
 
-_WEBAPI_TYPES = ("webapi", "ibkr_webapi", "oauth")
-
 
 def _build_live_broker(broker_cfg, *, client_id, readonly):
     """Construct the configured broker adapter.
@@ -566,10 +565,149 @@ def _open_ledger(backtest_cfg: dict, monitor, state_dir, live_broker,
     return trader
 
 
-def cmd_reconcile(args):
-    """Diff local PaperTrader positions against the live broker."""
-    from .paper_trader import PaperTrader
+# Exit status of `reconcile`: 1 = ledger and broker differ, 2 = the
+# comparison could not be made (ledger or broker unreadable).
+RECONCILE_DRIFT_EXIT_CODE = 1
+RECONCILE_FAILED_EXIT_CODE = 2
+
+
+def _reconcile_alert(config: dict, market: dict, subject: str, message: str) -> bool:
+    """LINE and email, both: a ledger that disagrees with a real-money
+    account must not depend on LINE's monthly quota (it used to go to LINE
+    only). True if either channel took it. Never raises."""
     from .notifier import LineNotifier
+    from .email_notifier import EmailNotifier
+
+    sent = False
+    try:
+        sent = LineNotifier(
+            config.get("line", {}),
+            currency_symbol=market["currency_symbol"],
+            market_name=market["market_name"],
+        ).send(message)
+    except Exception as e:  # noqa: BLE001
+        console.print(f"[red]LINE alert failed: {type(e).__name__}[/red]")
+    try:
+        sent = EmailNotifier(config.get("email", {})).send(subject, message) or sent
+    except Exception as e:  # noqa: BLE001
+        console.print(f"[red]Email alert failed: {type(e).__name__}[/red]")
+    return sent
+
+
+def _reconcile_cash(trader, broker, tolerance):
+    """Compare ledger cash with the broker's. Returns (line to print, alert
+    line or None). Never raises: the positions result must still come out.
+
+    Printed always, alerted only when broker.reconcile_cash_tolerance is set
+    and exceeded. The two are not expected to match to the yen: the ledger
+    credits a dividend at its ex-date and the broker pays it weeks later, and
+    an order still working is in neither figure the same way. So there is no
+    default threshold; pick one after watching the printed difference.
+    """
+    try:
+        value = broker.get_account_summary().get("TotalCashValue")
+        if value is None:
+            raise ValueError("no TotalCashValue in the account summary")
+        broker_cash = float(value)
+    except Exception as e:  # noqa: BLE001
+        return f"Cash: not compared ({type(e).__name__}: {e})", None
+    diff = trader.cash - broker_cash
+    # The difference only, not the two balances: this output goes to the
+    # cron log, which is a plain file on the server.
+    line = f"Cash: ledger minus broker = {diff:+,.0f}"
+    if tolerance is None:
+        return line + "; no tolerance set, not alerting", None
+    try:
+        limit = abs(float(tolerance))
+    except (TypeError, ValueError):
+        return line + f"; broker.reconcile_cash_tolerance {tolerance!r} is not a number", None
+    if abs(diff) <= limit:
+        return line + f"; within the tolerance of {limit:,.0f}", None
+    return (line + f"; OVER the tolerance of {limit:,.0f}",
+            f"  cash: ledger minus broker = {diff:+,.0f} (tolerance {limit:,.0f})")
+
+
+def _shares_by_ticker(rows) -> dict:
+    out: dict = {}
+    for p in rows or []:
+        out[p["ticker"]] = out.get(p["ticker"], 0) + int(p["shares"])
+    return {t: n for t, n in out.items() if n}
+
+
+def _reconcile_broker_shares(broker, local: dict):
+    """The broker's share counts to compare the ledger with, and a line for
+    the output about the positions reads when there is something to say
+    (else None).
+
+    The default positions read is cached at IBKR: it can be stale or empty
+    right after a fill and on a session's first call, and every reconcile
+    run opens a new session. A difference that exists only in that read is
+    not drift. So when it disagrees with the ledger:
+
+    1. The uncached listing is read as well and each ticker gets the larger
+       of the two counts. That is the rule the SELL path uses
+       (PaperTrader._broker_shares): the uncached reply can be short or
+       unparseable, and must not shrink what the cached read showed.
+    2. A ledger position that still differs is asked for by itself
+       (get_position_shares, matched on the contract id), again as the SELL
+       path does. The listing names its rows from a text field; this read
+       does not depend on that.
+    3. A row of the uncached listing under a ticker that neither the ledger
+       nor the cached read knows counts only if that listing holds more
+       shares than the other tickers account for. Otherwise it is a
+       position already counted, under a name that was not recognised.
+
+    A read that fails leaves the others standing.
+    """
+    cached = _shares_by_ticker(broker.get_positions())
+    if cached == local:
+        return cached, None
+    notes = []
+    try:
+        listed = _shares_by_ticker(broker.get_positions(fresh=True))
+    except Exception as e:  # noqa: BLE001
+        listed = {}
+        notes.append(f"the uncached read failed ({type(e).__name__}: {e})")
+    merged = {t: max(cached.get(t, 0), listed.get(t, 0), key=abs)
+              for t in set(cached) | set(listed)}
+    fresh = dict(listed)        # per ticker, the larger of the uncached reads
+
+    read_one = getattr(broker, "get_position_shares", None)
+    if callable(read_one):
+        for t in sorted(local):
+            if merged.get(t, 0) == local[t]:
+                continue
+            try:
+                n = int(read_one(t))
+            except Exception as e:  # noqa: BLE001
+                notes.append(f"the uncached read of {t} failed ({type(e).__name__}: {e})")
+                continue
+            if abs(n) > abs(merged.get(t, 0)):
+                merged[t] = n
+                fresh[t] = n
+
+    unknown = sorted(t for t in listed if t not in local and t not in cached)
+    if unknown:
+        accounted = sum(abs(n) for t, n in merged.items() if t not in unknown)
+        if sum(abs(n) for n in listed.values()) <= accounted:
+            for t in unknown:
+                del merged[t]
+            notes.append(
+                "not counted from the uncached listing: "
+                + ", ".join(f"{t} ({listed[t]})" for t in unknown)
+                + ", it holds no more shares than the other tickers account for")
+
+    differ = sorted(t for t in merged if cached.get(t, 0) != fresh.get(t, 0))
+    if differ:
+        notes.insert(0, "cached / uncached read differ for "
+                     + ", ".join(f"{t} ({cached.get(t, 0)} / {fresh.get(t, 0)})" for t in differ)
+                     + "; the larger count is used")
+    return merged, ("Positions: " + "; ".join(notes)) if notes else None
+
+
+def cmd_reconcile(args):
+    """Diff local PaperTrader positions (and cash) against the live broker."""
+    from .paper_trader import PaperTrader
 
     config = load_config(args.config)
     market = get_market_settings(config)
@@ -577,22 +715,43 @@ def cmd_reconcile(args):
     if not broker_cfg.get("enabled"):
         console.print("[yellow]broker not enabled in config — nothing to reconcile[/yellow]")
         return
+    name = market["market_name"]
 
-    state_dir = Path(market["state_dir"]) if market["state_dir"] else None
-    trader = PaperTrader(config["backtest"], state_dir=state_dir)
-    local = {t: p.shares for t, p in trader.positions.items()}
-
-    broker = _build_live_broker(
-        broker_cfg,
-        client_id=broker_cfg.get("reconcile_client_id", 98),
-        readonly=True,
-    )
+    # A reconcile that cannot run is a check that is not happening: it used
+    # to end in a traceback that only the cron log saw.
     try:
-        broker.connect()
-        broker_positions = broker.get_positions()
-    finally:
-        broker.disconnect()
-    broker_map = {p["ticker"]: p["shares"] for p in broker_positions}
+        state_dir = Path(market["state_dir"]) if market["state_dir"] else None
+        trader = PaperTrader(config["backtest"], state_dir=state_dir)
+        local = {t: p.shares for t, p in trader.positions.items()}
+        # Orders the ledger still tracks: a difference on such a ticker is
+        # most likely a fill the monitor has not booked yet. Still reported
+        # (an order tracked for days must not hide drift), but said.
+        working = {t: o.get("side") for t, o in trader.pending_orders.items()}
+
+        broker = _build_live_broker(
+            broker_cfg,
+            client_id=broker_cfg.get("reconcile_client_id", 98),
+            readonly=True,
+        )
+        try:
+            broker.connect()
+            broker_map, read_note = _reconcile_broker_shares(broker, local)
+            cash_line, cash_alert = _reconcile_cash(
+                trader, broker, broker_cfg.get("reconcile_cash_tolerance"))
+        finally:
+            broker.disconnect()
+    except Exception as e:  # noqa: BLE001
+        reason = f"{type(e).__name__}: {e}"
+        console.print(f"[bold red]Reconcile could not run: {reason}[/bold red]", markup=False)
+        _reconcile_alert(
+            config, market,
+            f"[kabu-trader {name}] Reconcile could NOT run",
+            f"⚠️ Reconcile could NOT run [{name}]\n"
+            f"\n"
+            f"Ledger and broker were not compared.\n"
+            f"Reason: {reason}",
+        )
+        sys.exit(RECONCILE_FAILED_EXIT_CODE)
 
     both = set(local) & set(broker_map)
     matched = {t for t in both if local[t] == broker_map[t]}
@@ -601,7 +760,7 @@ def cmd_reconcile(args):
     broker_only = set(broker_map) - set(local)
 
     name_of = _name_lookup(config)
-    table = Table(title=f"Reconcile [{market['market_name']}]")
+    table = Table(title=f"Reconcile [{name}]")
     table.add_column("Ticker")
     table.add_column("Name")
     table.add_column("Local shares", justify="right")
@@ -613,33 +772,49 @@ def cmd_reconcile(args):
         ls, bs = mismatched[t]
         table.add_row(t, name_of(t), str(ls), str(bs), "[red]MISMATCH[/red]")
     for t in sorted(local_only):
-        table.add_row(t, name_of(t), str(local[t]), "—", "[yellow]local only[/yellow]")
+        table.add_row(t, name_of(t), str(local[t]), "—", "[red]LOCAL ONLY[/red]")
     for t in sorted(broker_only):
         table.add_row(t, name_of(t), "—", str(broker_map[t]), "[red]BROKER ONLY[/red]")
     console.print(table)
+    if read_note:
+        console.print(read_note, markup=False)
+    console.print(cash_line, markup=False)
 
-    drift = bool(mismatched or broker_only)
-    if drift:
-        notifier = LineNotifier(
-            config.get("line", {}),
-            currency_symbol=market["currency_symbol"],
-            market_name=market["market_name"],
-        )
-        lines = [f"⚠️ Reconcile drift [{market['market_name']}]"]
-        for t, (ls, bs) in mismatched.items():
-            n = name_of(t)
-            lines.append(f"  {t} {n}: local={ls}, broker={bs}".rstrip())
-        for t in broker_only:
-            n = name_of(t)
-            lines.append(f"  {t} {n}: broker={broker_map[t]} (not in local)".rstrip())
-        notifier.send("\n".join(lines))
-        console.print("[red]Drift detected — LINE alert sent.[/red]")
-        sys.exit(1)
-    if local_only:
+    # A position only the ledger holds is drift too. It was reported without
+    # an alert ("likely pre-broker"), but a live SELL for it is refused (the
+    # broker has nothing to sell), so its stop cannot execute.
+    if mismatched or broker_only or local_only or cash_alert:
+        lines = [f"⚠️ Reconcile drift [{name}]"]
+        def label(t):
+            return f"{t} {name_of(t)}".strip()
+
+        def hint(t):
+            side = working.get(t)
+            return (f" [a {side} order for it is still tracked: a fill may "
+                    f"not be booked yet]") if side else ""
+
+        for t, (ls, bs) in sorted(mismatched.items()):
+            lines.append(f"  {label(t)}: local={ls}, broker={bs}{hint(t)}")
+        for t in sorted(local_only):
+            lines.append(f"  {label(t)}: local={local[t]} (not at the broker){hint(t)}")
+        for t in sorted(broker_only):
+            lines.append(f"  {label(t)}: broker={broker_map[t]} (not in local){hint(t)}")
+        if cash_alert:
+            lines.append(cash_alert)
+        # What the reader needs to judge a "not at the broker": whether the
+        # positions reads themselves are in doubt.
+        if read_note:
+            lines.append(f"  {read_note}")
+        if local_only and not broker_map:
+            lines.append("  The broker reported no positions at all. If the account "
+                         "does hold shares, it is the read that is wrong, not the ledger.")
+        sent = _reconcile_alert(
+            config, market, f"[kabu-trader {name}] Reconcile drift", "\n".join(lines))
         console.print(
-            f"[yellow]{len(local_only)} local-only position(s) "
-            "(likely pre-broker — not alerting)[/yellow]"
+            "[red]Drift detected — alert sent (LINE and email).[/red]" if sent
+            else "[bold red]Drift detected — and NO alert could be sent.[/bold red]"
         )
+        sys.exit(RECONCILE_DRIFT_EXIT_CODE)
 
 
 def _market_snapshot(config, market, fetcher):
