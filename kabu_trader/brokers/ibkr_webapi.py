@@ -35,6 +35,8 @@ import threading
 import time
 from typing import Optional
 
+from . import OrderOutcomeUnknown
+
 # IBKR live market-data field codes for the snapshot endpoint.
 _FLD_LAST = "31"
 _FLD_BID = "84"
@@ -46,6 +48,40 @@ _TERMINAL_STATUSES = {"Filled", "Cancelled", "ApiCancelled", "Inactive", "Reject
 # request itself is immediate; the thread ends at once unless it is in the
 # middle of a request, and then as soon as that request returns.
 _TICKLER_STOP_TIMEOUT_S = 2.0
+
+
+# HTTP statuses of a proxy that did not get an answer in time: the request may
+# still have been processed behind it.
+_UNKNOWN_HTTP_STATUS = {502, 503, 504}
+# ibind error texts (ExternalBrokerError without an HTTP status) after which
+# the order may be at the broker: the connection failed while the request
+# was under way, the reply could not be read, or the broker says an order
+# with this client order id is already registered (an earlier attempt of the
+# library's own retry got through).
+_UNKNOWN_ERROR_TEXTS = (
+    "Connection error", "request error", "failed to complete request",
+    "Timeout error", "invalid JSON", "unknown data was returned",
+    "already registered",
+)
+
+
+def _outcome_unknown(exc: BaseException) -> bool:
+    """True when an error from the order request does not say whether the
+    broker has the order.
+
+    ibind retries a request that timed out (the order POST included) and
+    then raises the builtin TimeoutError; a timeout says nothing about
+    whether the server processed the request. An HTTP error status, or an
+    error in the reply's body, is the broker's answer: the order was refused.
+    """
+    if isinstance(exc, TimeoutError):
+        return True
+    if type(exc).__name__ != "ExternalBrokerError":
+        return False
+    text = str(exc)
+    if any(marker in text for marker in _UNKNOWN_ERROR_TEXTS):
+        return True
+    return getattr(exc, "status_code", None) in _UNKNOWN_HTTP_STATUS
 
 
 def _parse_fill(sd: dict) -> tuple[int, float]:
@@ -415,21 +451,38 @@ class IBKRWebAPIBroker:
         )
 
         with self._lock:
-            res = client.place_order(order, self._answers(), account_id=self.account_id)
-            data = res.data if hasattr(res, "data") else res
-            first = data[0] if isinstance(data, (list, tuple)) and data else data
-            order_id = str(
-                (first or {}).get("order_id")
-                or (first or {}).get("orderId")
-                or (first or {}).get("id")
-                or ""
-            )
+            # From here on the request may reach the broker. An error that
+            # does not say whether it did must not look like "not sent": the
+            # ledger would send the order again on its next check.
+            try:
+                res = client.place_order(order, self._answers(), account_id=self.account_id)
+            except Exception as e:
+                if _outcome_unknown(e):
+                    raise OrderOutcomeUnknown(f"{type(e).__name__}: {e}", coid=coid) from e
+                raise
+            # The broker answered without an error. Nothing below may turn
+            # that into "not sent" either.
+            try:
+                data = res.data if hasattr(res, "data") else res
+                first = data[0] if isinstance(data, (list, tuple)) and data else data
+                order_id = str(
+                    (first or {}).get("order_id")
+                    or (first or {}).get("orderId")
+                    or (first or {}).get("id")
+                    or ""
+                )
+                status = (first or {}).get("order_status") or (first or {}).get("status") or ""
+            except Exception as e:
+                raise OrderOutcomeUnknown(
+                    f"the broker's reply to the order could not be read "
+                    f"({type(e).__name__}: {e})", coid=coid) from e
 
             # Poll for a terminal status (~10s), like the TWS-API adapter.
             # Always query order_status at least once: the place_order reply
             # carries no fill fields, so breaking on a terminal status there
-            # would report 0 filled at price 0.
-            status = (first or {}).get("order_status") or (first or {}).get("status") or ""
+            # would report 0 filled at price 0. A status reply that cannot be
+            # read or parsed is skipped like one that did not arrive: the
+            # order is returned as accepted and the ledger follows it.
             filled = 0
             avg_price = 0.0
             polled = False
@@ -440,11 +493,13 @@ class IBKRWebAPIBroker:
                 try:
                     st = client.order_status(order_id)
                     sd = st.data if hasattr(st, "data") else st
+                    seen = sd.get("order_status") or sd.get("status") or status
+                    got = _parse_fill(sd)
                 except Exception:
                     continue
                 polled = True
-                status = sd.get("order_status") or sd.get("status") or status
-                filled, avg_price = _parse_fill(sd)
+                status = seen
+                filled, avg_price = got
 
         # A Filled order is fully filled by definition; if the reply still
         # lacks a parseable quantity, trust the status rather than reporting
@@ -617,6 +672,10 @@ class IBKRWebAPIBroker:
             filled = int(float(o.get("filledQuantity") or o.get("cumFill") or 0) or 0)
             out.append({
                 "order_id": str(o.get("orderId") or o.get("order_id") or ""),
+                # The client order id we sent, if the row carries it: it
+                # tells our order from another one for the same ticker.
+                "coid": str(o.get("order_ref") or o.get("orderRef")
+                            or o.get("cOID") or ""),  # VERIFY: key name
                 "ticker": self._ticker_from_position(o),
                 "side": (o.get("side") or "").upper(),
                 "shares": total,

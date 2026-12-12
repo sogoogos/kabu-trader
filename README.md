@@ -648,10 +648,17 @@ The cash difference is always printed (`Cash: ledger minus broker = …`, the br
 | Situation | Alert | Setting |
 |---|---|---|
 | A live SELL fails (broker positions unreadable, order not confirmed or refused, order ended unfilled, the exit raised) | First failure, then every 30 min while it keeps failing; at once when it starts failing in a different way. The exit itself is retried on every check | `backtest.sell_failure_alert_repeat_minutes` (default 30; 0 = every failure) |
+| The broker does not answer an order (timeout, dropped connection, unreadable reply) | `not confirmed` at once: the order may or may not be there. Then `found at the broker`, or, when the broker's order list has not shown it, `not placed` | `backtest.unconfirmed_order_checks` (default 2 looks) |
 | A step of the monitor loop raises | First time per step and kind of error, then after 1 h, 2 h, 4 h … up to once a day while it keeps failing (the exit check: every hour). A step that has not failed for 20 hours starts again at the first interval. The loop keeps running, and the daily summary counts the day's errors | `monitor.error_alert_repeat_seconds` (default 3600, the first interval) |
 | Broker API down in the watchdog window | After 5 min, then every 30 min, and once on recovery | `broker.health_alert_after_seconds`, `broker.health_alert_repeat_seconds` |
 
 All of these go to LINE and email. Because the loop now survives a failed step, one more rule applies: while the ledger cannot be saved (disk full, read-only filesystem) no new position is opened, since a position that exists only in memory is lost on a restart. Exits go on and are announced as usual; an alert says `Ledger could NOT be saved` (at most hourly) and another one when it is saved again, and the daily summary says `LEDGER NOT SAVED` meanwhile. Do not restart the monitor in that state before the cause is fixed.
+
+An order is not sent a second time while the first one may be at the broker:
+
+- **No answer from the broker.** A timeout does not say whether the order arrived. The order is tracked without an id, no other order for the ticker is sent, and every check looks for it in the broker's order list (by the client order id when the list carries it, otherwise by ticker and side). Found, it is followed like any working order and its fills are booked. Not found on `backtest.unconfirmed_order_checks` looks at least 30 s apart (default 2, about two minutes with the 60 s exit check), it counts as not placed: a SELL is sent again, for no more than the broker holds, and a BUY is not retried that day. An error that is the broker's answer (an HTTP error status, a rejection) is still "not sent", and a SELL is retried on the next check as before.
+- **A BUY the broker accepts and then ends without a fill** is not sent again that day. A SELL in the same situation is, since an exit has to keep trying.
+- **A reply that cannot be booked** leaves the order tracked by its id, and one tracked order that cannot be followed no longer stops the others or the exit check.
 
 Two timeouts keep a stalled connection from holding the (single-threaded) loop, and with it the exit checks: `line.timeout_seconds` (default 10) and `llm_sentiment.timeout_seconds` (default 60, with `llm_sentiment.max_retries`, default 1).
 
