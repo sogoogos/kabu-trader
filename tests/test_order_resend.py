@@ -27,6 +27,13 @@ Found in the review of the first version of the fix:
 7. A BUY given up after two looks and filled after all was shares without a
    stop until the next reconcile.
 
+And in the review of that:
+
+8. A market order has usually filled by the first look, and a filled row
+   was no longer taken for it when the list carries no client order ids.
+9. A replacement SELL that the broker refuses as a twin proves that the
+   first order exists; it was looked for and sent again all the same.
+
 No network: the broker is a fake; the adapter tests use a fake ibind, and
 one class the real ibind client with its HTTP session scripted.
 """
@@ -128,6 +135,8 @@ class _Case(unittest.TestCase):
         self.addCleanup(out.__exit__, None, None, None)
 
     def trader(self, broker, held=True, **cfg):
+        for old in self.dir.iterdir():           # a ledger of its own each time
+            old.unlink()
         self.notify = mock.MagicMock(return_value=True)
         t = PaperTrader({**CFG, **cfg}, state_dir=self.dir, live_broker=broker,
                         notify=self.notify)
@@ -402,6 +411,17 @@ class LostSellReplyTests(_Case):
         self.assertEqual(len(b.placed), 1)
         self.assertIn("[kabu-trader] Live SELL blocked, not held at broker: 7203.T",
                       self.subjects())
+        body = self.alerts()[-1][1]
+        self.assertIn("was to replace one whose reply was lost", body)
+        self.assertIn("that first order has most likely filled", body)
+
+    def test_the_usual_not_held_alert_keeps_its_wording(self):
+        b = Broker(positions={})
+        t = self.trader(b)
+        self.stop(t, 0)
+        body = self.alerts()[0][1]
+        self.assertIn("the broker reports none (cached and uncached reads)", body)
+        self.assertNotIn("whose reply was lost", body)
 
     def test_a_normal_sell_still_trusts_a_cached_count_that_is_enough(self):
         b = Broker()
@@ -426,37 +446,93 @@ class LostSellReplyTests(_Case):
         self.assertEqual([x["action"] for x in trades], ["SELL"])
         self.assertEqual(b.placed[1]["coid"], "kt-1-100")
 
-    def test_a_twin_of_an_order_that_is_there_after_all_is_refused_by_its_id(self):
+    TWIN = OrderOutcomeUnknown(
+        "ExternalBrokerError: Order couldn't be submitted: Local order ID=kt-1-100 "
+        "already exists", coid="kt-1-100", exists=True)
+
+    def test_a_twin_refused_by_its_id_proves_the_first_order_exists(self):
         # The first order is working and the list does not show it. The
-        # replacement carries its client order id, the broker refuses a
-        # second order under it, and the adapter reports that as "an order
-        # with this id exists": tracked again, not a second SELL beside it.
-        twin = OrderOutcomeUnknown(
-            "ExternalBrokerError: Order couldn't be submitted: Local order ID=kt-1-100 "
-            "already exists", coid="kt-1-100")
-        b = Broker(place=[LOST, twin])
+        # replacement carries its client order id and the broker refuses a
+        # second order under it: the first one is there. It is not looked
+        # for and sent again every two minutes; it stays tracked.
+        b = Broker(place=[LOST, self.TWIN])
         t = self.trader(b)
         self.stop(t, 0)
         self.tick(t, 1)
         self.tick(t, 2)                      # dropped and sent again: refused as a twin
         self.assertEqual([o.get("coid") for o in b.placed], [None, "kt-1-100"])
         order = t.pending_orders["7203.T"]
-        self.assertEqual((order["unconfirmed"], order["coid"]), (True, "kt-1-100"))
+        self.assertEqual((order["unconfirmed"], order["coid"], order["exists"]),
+                         (True, "kt-1-100", True))
         self.assertEqual(t._resend, {})
-        self.tick(t, 3)                      # and nothing more until it is looked for again
-        self.assertEqual(len(b.placed), 2)
+        for i in range(3, 40):
+            self.tick(t, i)
+        self.assertEqual(len(b.placed), 2)                   # nothing more is sent
+        self.assertIn("7203.T", t.pending_orders)
+        self.assertEqual(self.subjects(), [
+            "[kabu-trader] Live SELL not confirmed: 7203.T",
+            "[kabu-trader] Live SELL was not placed, sending again: 7203.T",
+            "[kabu-trader] Live SELL is at the broker, not in its order list: 7203.T",
+        ])
+        body = self.alerts()[2][1]
+        self.assertIn("refused a second order under the client order id", body)
+        self.assertIn("It is not sent again.", body)
+        self.assertNotIn("retried on every check", body)
 
-    def test_a_refused_replacement_is_tried_again_the_same_way(self):
-        b = Broker(place=[LOST, RuntimeError("HTTP 400: rejected"), FILLED])
+    def test_once_the_list_shows_it_the_order_is_followed(self):
+        b = Broker(place=[LOST, self.TWIN])
         t = self.trader(b)
         self.stop(t, 0)
         self.tick(t, 1)
-        self.tick(t, 2)                      # replacement refused
-        self.assertEqual(t._resend["7203.T"]["coid"], "kt-1-100")
-        trades = self.tick(t, 3)             # still a replacement: uncached, same id
-        self.assertEqual([x["action"] for x in trades], ["SELL"])
+        self.tick(t, 2)
+        b.orders = [row("9")]
+        b.status["9"] = {"status": "Filled", "filled_shares": 100, "avg_fill_price": 880.0}
+        trades = self.tick(t, 3)
+        self.assertEqual([(x["action"], x["price"]) for x in trades], [("SELL", 880.0)])
+        self.assertEqual((t.positions, t.pending_orders), ({}, {}))
+
+    def test_a_replacement_that_just_gets_no_answer_is_looked_for_again(self):
+        # No answer is not "it exists": the usual looks, then another try.
+        b = Broker(place=[LOST, LOST, FILLED])
+        t = self.trader(b)
+        self.stop(t, 0)
+        for i in range(1, 5):
+            self.tick(t, i)
         self.assertEqual([o.get("coid") for o in b.placed], [None, "kt-1-100", "kt-1-100"])
-        self.assertEqual(t._resend, {})
+        self.assertEqual((t.positions, t.pending_orders), ({}, {}))
+        self.assertNotIn("is at the broker", " ".join(self.subjects()))
+
+    def test_a_first_order_under_a_known_id_is_just_not_confirmed(self):
+        # Not a replacement: nothing says which order that id belongs to.
+        b = Broker(place=[self.TWIN, FILLED])
+        t = self.trader(b)
+        self.stop(t, 0)
+        self.assertEqual(self.subjects(), ["[kabu-trader] Live SELL not confirmed: 7203.T"])
+        self.assertIs(t.pending_orders["7203.T"]["exists"], True)
+        self.tick(t, 1)
+        self.tick(t, 2)
+        self.assertEqual(len(b.placed), 1)                   # kept: the broker knows the id
+
+    def test_a_refused_replacement_is_tried_again_under_a_new_id(self):
+        # Refused for a reason of its own. The next attempt is still sized
+        # by the uncached read, but a refused id may stay registered at the
+        # broker: under it every later attempt would be refused as a twin.
+        for refusal in (RuntimeError("HTTP 400: rejected"),
+                        {"order_id": "8", "status": "Rejected", "filled_shares": 0}):
+            with self.subTest(refusal=refusal):
+                b = Broker(place=[LOST, refusal, FILLED])
+                t = self.trader(b)
+                self.stop(t, 0)
+                self.tick(t, 1)
+                self.tick(t, 2)              # replacement refused
+                self.assertEqual(t._resend, {"7203.T": {"coid": "", "day": "2026-12-10"}})
+                b.cached = {"7203.T": 100}
+                reads = b.fresh_reads
+                trades = self.tick(t, 3)
+                self.assertEqual([x["action"] for x in trades], ["SELL"])
+                self.assertEqual([o.get("coid") for o in b.placed], [None, "kt-1-100", None])
+                self.assertEqual(b.fresh_reads, reads + 1)   # still the uncached read
+                self.assertEqual(t._resend, {})
 
     def test_a_replacement_the_broker_took_is_an_ordinary_order_from_then_on(self):
         # Accepted and working, then ended unfilled: the SELL after it is a
@@ -510,15 +586,20 @@ class LostSellReplyTests(_Case):
         self.assertEqual(t.positions["7203.T"].shares, 50)
         self.assertNotIn("found at the broker", " ".join(self.subjects()))
 
-    def test_without_an_id_it_is_only_a_single_working_row_of_its_size(self):
+    def test_without_an_id_it_is_a_single_working_or_filled_row_of_its_size(self):
         cases = [
-            ([row("3", status="Filled", coid="")], False),                  # ended
-            ([row("3", status="Inactive", coid="")], False),
-            ([row("3", coid="", shares=50)], False),                        # another size
-            ([row("3", coid=""), row("4", coid="")], False),                # two of them
-            ([row("3", coid="", shares=None)], False),                      # size not given
-            ([row("3", coid="")], True),
+            ([row("3", coid="")], True),                                    # working
             ([row("3", coid=""), row("4", status="Cancelled", coid="")], True),
+            ([row("3", status="Filled", coid="")], True),                   # filled already
+            ([row("3", coid=""), row("4", status="Filled", coid="")], True),    # working first
+            ([row("3", status="Inactive", coid="")], False),                # ended otherwise
+            ([row("3", status="Cancelled", coid="")], False),
+            ([row("3", status="Rejected", coid="")], False),
+            ([row("3", coid="", shares=50)], False),                        # another size
+            ([row("3", status="Filled", coid="", shares=50)], False),
+            ([row("3", coid=""), row("4", coid="")], False),                # two of them
+            ([row("3", status="Filled", coid=""), row("4", status="Filled", coid="")], False),
+            ([row("3", coid="", shares=None)], False),                      # size not given
         ]
         for rows, found in cases:
             with self.subTest(rows=rows):
@@ -526,6 +607,41 @@ class LostSellReplyTests(_Case):
                 t = self.trader(b)
                 self.stop(t, 0)
                 b.orders = rows
+                t.poll_pending_orders(at(1))
+                self.assertEqual(t.pending_orders["7203.T"]["order_id"], "3" if found else "")
+
+    def test_a_sell_that_filled_at_once_is_booked_from_a_list_without_ids(self):
+        # The usual course of a market order whose reply was lost.
+        b = Broker(place=LOST)
+        t = self.trader(b)
+        self.stop(t, 0)
+        b.positions = {}
+        b.orders = [row("3", status="Filled", coid="")]
+        b.status["3"] = {"status": "Filled", "filled_shares": 100, "avg_fill_price": 895.0}
+        trades = self.tick(t, 1)
+        self.assertEqual([(x["action"], x["price"]) for x in trades], [("SELL", 895.0)])
+        self.assertEqual((t.positions, t.pending_orders), ({}, {}))
+        self.assertEqual(len(b.placed), 1)
+
+    def test_a_filled_row_is_not_taken_when_the_ledger_booked_a_fill_that_day(self):
+        # It may be the order behind that fill. Only this ticker, side and
+        # day count.
+        def booked(ticker, action, day):
+            return {"action": action, "ticker": ticker, "timestamp": f"{day} 09:30:00"}
+
+        cases = [
+            (booked("7203.T", "SELL", "2026-12-10"), False),
+            (booked("7203.T", "BUY", "2026-12-10"), True),
+            (booked("6758.T", "SELL", "2026-12-10"), True),
+            (booked("7203.T", "SELL", "2026-12-09"), True),
+        ]
+        for trade, found in cases:
+            with self.subTest(trade=trade):
+                b = Broker(place=LOST)
+                t = self.trader(b)
+                t.trade_log.append(trade)
+                self.stop(t, 0)
+                b.orders = [row("3", status="Filled", coid="")]
                 t.poll_pending_orders(at(1))
                 self.assertEqual(t.pending_orders["7203.T"]["order_id"], "3" if found else "")
 
@@ -679,6 +795,18 @@ class LostBuyReplyTests(_Case):
         b.status["4"] = {"status": "Filled", "filled_shares": 100, "avg_fill_price": 1010.0}
         trades = t.poll_pending_orders(at(30))
         self.assertEqual([(x["action"], x["shares"]) for x in trades], [("BUY", 100)])
+        self.assertEqual(t.positions["6758.T"].shares, 100)
+        self.assertEqual(t.pending_orders, {})
+
+    def test_a_buy_that_filled_at_once_is_booked_from_a_list_without_ids(self):
+        b = Broker(place=LOST)
+        t = self.trader(b, held=False)
+        self.buy(t, 0)
+        b.orders = [row("4", side="BUY", status="Filled", ticker="6758.T", coid="")]
+        b.status["4"] = {"status": "Filled", "filled_shares": 100, "avg_fill_price": 1004.0}
+        trades = t.poll_pending_orders(at(1))
+        self.assertEqual([(x["action"], x["shares"], x["price"]) for x in trades],
+                         [("BUY", 100, 1004.0)])
         self.assertEqual(t.positions["6758.T"].shares, 100)
         self.assertEqual(t.pending_orders, {})
 
@@ -1059,8 +1187,23 @@ class AdapterOutcomeTests(unittest.TestCase):
         for exc in cases:
             with self.subTest(str(exc)[:60]):
                 self.client.place_order.side_effect = exc
-                with self.assertRaises(OrderOutcomeUnknown):
+                with self.assertRaises(OrderOutcomeUnknown) as cm:
                     self._place()
+                self.assertIs(cm.exception.exists, True)
+
+    def test_no_answer_does_not_say_the_order_exists(self):
+        for exc in (TimeoutError("x"), ExternalBrokerError("IbkrClient: Connection error x"),
+                    IndexError("list index out of range")):
+            with self.subTest(str(exc)):
+                self.client.place_order.side_effect = exc
+                with self.assertRaises(OrderOutcomeUnknown) as cm:
+                    self._place()
+                self.assertIs(cm.exception.exists, False)
+        self.client.place_order.side_effect = None
+        self.client.place_order.return_value = _Result("garbage")
+        with self.assertRaises(OrderOutcomeUnknown) as cm:
+            self._place()
+        self.assertIs(cm.exception.exists, False)
 
     def test_a_client_order_id_can_be_given_for_a_replacement(self):
         self._place()

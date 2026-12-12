@@ -13,12 +13,15 @@ class OrderOutcomeUnknown(Exception):
     An adapter raises this instead of the original error so the ledger does
     not treat the order as "not sent" and send it again. `coid` is the
     client order id the request carried, if any: it is how the order can be
-    recognised in the broker's order list.
+    recognised in the broker's order list. `exists` is True when the error
+    itself says that an order with this client order id is registered: the
+    answer to a second order under an id that was used before.
     """
 
-    def __init__(self, message: str, coid: str = ""):
+    def __init__(self, message: str, coid: str = "", exists: bool = False):
         super().__init__(message)
         self.coid = coid or ""
+        self.exists = bool(exists)
 
 
 def is_webapi(broker_cfg) -> bool:

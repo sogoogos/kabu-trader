@@ -62,6 +62,13 @@ def _error_in_body(text: str) -> bool:
     return isinstance(body, dict) and "error" in body
 
 
+def _names_known_order_id(text: str) -> bool:
+    """True for the broker's answer to an order whose client order id it
+    already has ("Order couldn't be submitted: Local order ID=..."; ibind
+    turns one wording of it into "Orders are already registered")."""
+    return "Local order ID" in text or "already registered" in text
+
+
 def _order_refused(exc: BaseException) -> bool:
     """True when an error from the order request is the broker saying that
     it did not take the order. Anything else leaves the outcome open: the
@@ -78,7 +85,7 @@ def _order_refused(exc: BaseException) -> bool:
     order with that id exists.
     """
     text = str(exc)
-    if "Local order ID" in text or "already registered" in text:
+    if _names_known_order_id(text):
         return False
     name = type(exc).__name__
     if name == "ExternalBrokerError":
@@ -494,7 +501,9 @@ class IBKRWebAPIBroker:
             except Exception as e:
                 if _order_refused(e):
                     raise
-                raise OrderOutcomeUnknown(f"{type(e).__name__}: {e}", coid=coid) from e
+                raise OrderOutcomeUnknown(
+                    f"{type(e).__name__}: {e}", coid=coid,
+                    exists=_names_known_order_id(str(e))) from e
             # The broker answered without an error. Nothing below may turn
             # that into "not sent" either.
             try:
