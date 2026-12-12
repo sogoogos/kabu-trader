@@ -205,7 +205,9 @@ class AdapterPositionTests(unittest.TestCase):
         b = _webapi(None)
         b._client = None
         b._ensure_brokerage_session = lambda c=None: None
-        with mock.patch.dict(sys.modules, {"ibind": fake_ibind}):
+        with mock.patch.dict(sys.modules, {
+                "ibind": fake_ibind, "ibind.oauth": fake_ibind.oauth,
+                "ibind.oauth.oauth1a": fake_ibind.oauth.oauth1a}):
             b.connect()
         client.portfolio_accounts.assert_called_once_with()
         self.assertEqual(b.account_id, "U0")

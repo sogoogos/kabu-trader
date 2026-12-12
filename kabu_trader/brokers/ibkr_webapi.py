@@ -42,6 +42,10 @@ _FLD_ASK = "86"
 _FLD_CLOSE = "7296"  # prior close  # VERIFY
 
 _TERMINAL_STATUSES = {"Filled", "Cancelled", "ApiCancelled", "Inactive", "Rejected"}
+# How long to wait for a dropped client's keep-alive thread to end. The stop
+# request itself is immediate; the thread ends at once unless it is in the
+# middle of a request, and then as soon as that request returns.
+_TICKLER_STOP_TIMEOUT_S = 2.0
 
 
 def _parse_fill(sd: dict) -> tuple[int, float]:
@@ -102,22 +106,38 @@ class IBKRWebAPIBroker:
             if self._client is not None:
                 return
             from ibind import IbkrClient
-            client = IbkrClient(use_oauth=True)
-            # LST is fetched on construction, but the brokerage (iserver)
-            # session is NOT established immediately: the first
-            # initialize_brokerage_session() returns established=False and
-            # /iserver/accounts is empty; it flips to established=True within a
-            # few seconds. Trading endpoints (orders/whatif) reject the account
-            # ("accountId is not valid") until then, so retry until established.
-            self._ensure_brokerage_session(client)
-            # Prime /iserver/accounts — required before market-data snapshots and
-            # order endpoints, which otherwise 500 with 'Please query /accounts
-            # first'.
+            from ibind.oauth.oauth1a import OAuth1aConfig
+            # ibind would initialise the brokerage session inside the
+            # constructor, after it has started the keep-alive thread: a
+            # failure there raised out of the constructor and left that
+            # thread running on a client nobody holds. The same request is
+            # made as the first thing below instead, where the thread can
+            # be stopped. The requests and their order are what they were.
+            client = IbkrClient(
+                use_oauth=True,
+                oauth_config=OAuth1aConfig(init_brokerage_session=False))
             try:
-                client.receive_brokerage_accounts()
-            except Exception:
-                pass
-            client.start_tickler(60)
+                client.initialize_brokerage_session()
+                # LST is fetched on construction, but the brokerage (iserver)
+                # session is NOT established immediately: the first
+                # initialize_brokerage_session() returns established=False and
+                # /iserver/accounts is empty; it flips to established=True within a
+                # few seconds. Trading endpoints (orders/whatif) reject the account
+                # ("accountId is not valid") until then, so retry until established.
+                self._ensure_brokerage_session(client)
+                # Prime /iserver/accounts — required before market-data snapshots and
+                # order endpoints, which otherwise 500 with 'Please query /accounts
+                # first'.
+                try:
+                    client.receive_brokerage_accounts()
+                except Exception:
+                    pass
+                client.start_tickler(60)
+            except BaseException:
+                # The client is not kept, so its keep-alive thread must not
+                # be either (ibind starts it while the client is built).
+                self._stop_tickler(client)
+                raise
             self._client = client
             # /portfolio/accounts must be called before any other /portfolio
             # endpoint (positions, summary) — IBKR documents this. It used to
@@ -129,6 +149,29 @@ class IBKRWebAPIBroker:
                     client.portfolio_accounts()
                 except Exception as e:
                     print(f"IBKR /portfolio/accounts prime failed: {e}")
+
+    @staticmethod
+    def _stop_tickler(client) -> None:
+        """Stop the keep-alive thread of a client that is being dropped.
+
+        ibind starts that thread when an OAuth client is constructed, and it
+        calls /tickle once a minute until it is told to stop. A client that
+        was only dropped (a failed health check, a connect that did not get
+        an established session) kept tickling its old session for as long as
+        the process lived: one more thread with every reconnect attempt, and
+        the adapter retries every 30 s.
+
+        Only the thread is stopped. No logout: the next client uses the same
+        OAuth consumer, and whether logging the old one out can end the new
+        one's session has not been checked. Never raises.
+        """
+        if client is None:
+            return
+        try:
+            client.stop_tickler(_TICKLER_STOP_TIMEOUT_S)
+        except Exception as e:  # noqa: BLE001
+            print(f"IBKR Web API: could not stop the keep-alive thread of a "
+                  f"dropped client ({type(e).__name__}: {e})")
 
     def disconnect(self) -> None:
         with self._lock:
@@ -212,9 +255,11 @@ class IBKRWebAPIBroker:
             self._ensure_brokerage_session(client)
             return True, "ok"
         except Exception as e:
-            # Drop the (possibly dead) client so the next call reconnects.
+            # Drop the (possibly dead) client so the next call reconnects,
+            # and stop its keep-alive thread: dropping alone left it running.
             with self._lock:
-                self._client = None
+                dropped, self._client = self._client, None
+            self._stop_tickler(dropped)
             return False, f"{type(e).__name__}: {e}"
 
     # --- contract resolution ---
