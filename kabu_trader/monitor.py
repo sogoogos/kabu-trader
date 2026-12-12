@@ -1020,7 +1020,7 @@ class Monitor:
     def _check_gap_risk(self):
         """Pre-open overnight gap-down alert (notify-only, no auto-trading).
 
-        The bot only trades the 09:00-15:00 regular session, so a hard overnight
+        The bot only trades in the configured trading hours, so a hard overnight
         US selloff / VIX spike (which leads the JP open) leaves held positions
         exposed to a gap-down that the bot can't exit until the open. This sends
         one LINE+email heads-up in the pre-open window so the operator can act

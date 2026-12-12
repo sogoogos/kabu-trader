@@ -9,7 +9,7 @@ via docker-compose.
 - **Backtest** - Test trading strategies against historical data with detailed performance metrics
 - **Scan** - Scan stocks for current buy/sell signals
 - **Monitor** - Real-time price monitoring with alerts during market hours
-  (9:00-15:00 JST for Japan, 9:30-16:00 ET for US)
+  (9:00-15:25 JST for Japan, 9:30-16:00 ET for US; see [Trading hours](#trading-hours))
 - **LINE Alerts** - Get buy/sell signals sent to your phone via LINE (free)
 - **Multi-market** - Run JP and US in separate containers with isolated paper
   trading ledgers (JPY vs USD capital pools, Nikkei vs S&P 500 benchmark)
@@ -172,8 +172,8 @@ python3 -m kabu_trader.cli report --reset --yes
 python3 -m kabu_trader.cli broker
 
 # Reconcile local PaperTrader positions vs the live broker.
-# Sends a LINE alert (and exits 1) if there's drift on broker-held positions.
-# Good as a daily cron after market close.
+# Alerts on LINE and by email and exits 1 on drift (2 if it could not run).
+# Good as a daily cron after the close.
 python3 -m kabu_trader.cli reconcile
 
 # Use a custom config file
@@ -186,6 +186,12 @@ When running through Docker, prefix any of the above with `docker compose exec k
 docker compose exec kabu-trader-jp python -m kabu_trader.cli broker
 docker compose exec kabu-trader-jp python -m kabu_trader.cli reconcile
 ```
+
+### Trading hours
+
+`monitor.trading_hours_start` and `monitor.trading_hours_end` (in `monitor.timezone`) say when the monitor trades. Outside them the market counts as closed: the exit check does not run and no order is sent, a stop-loss included. Nothing is queued; exits are looked at again when trading hours start. Inside them, new BUYs wait during the lunch break (11:30 to 12:30 for Tokyo, `monitor.lunch_break`); exits do not.
+
+The example config uses 09:00 to 15:25 for Tokyo. The TSE has closed at 15:30 since 2024-11-05: continuous trading ends at 15:25, orders are only collected until 15:30, and the closing auction sets the price then. With `15:25` orders stop where continuous trading stops. Set a later end to keep sending into the auction, but not `15:30` itself: the end is inclusive and is checked at the moment an order is sent, so an order decided in the last second can arrive after the close and wait for the next session (`15:29` leaves a margin). An earlier end (the example used to say `15:00`, the close before that date) leaves the rest of the session without exits.
 
 ## Paper Trading (Dry Run)
 
