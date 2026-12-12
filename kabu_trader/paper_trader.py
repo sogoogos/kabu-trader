@@ -21,6 +21,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from .brokers import OrderOutcomeUnknown
+
 
 PROJECT_ROOT = Path(__file__).parent.parent
 DEFAULT_DATA_DIR = PROJECT_ROOT / "paper_trading"
@@ -209,6 +211,16 @@ _CANCEL_CONFIRM_INTERVAL = 0.5
 # as ended is checked against the broker's order list; after this many polls
 # in a row where neither the status nor the list can be read, tracking stops.
 _PAST_DAY_CHECK_LIMIT = 3
+# An order whose reply was lost is looked for in the broker's order list. A
+# look that does not show it counts only this long after the order was sent
+# or after the look before it: the list may not show a new order at once,
+# and two looks a few seconds apart (a full cycle polls twice) say little
+# more than one.
+_UNCONFIRMED_LOOK_GAP_S = 30
+# An order whose reply was lost and that can still not be looked for this
+# many minutes later (the order list cannot be read) gets one more alert:
+# nothing is sent for its ticker meanwhile, a stop included.
+_UNCONFIRMED_ALERT_MIN = 15
 # A SELL that fails again more than this many minutes (or the alert repeat
 # interval, if longer) after its previous failure counts as a new failure
 # (see _alert_sell_failure). Exit checks run about once a minute.
@@ -335,11 +347,27 @@ class PaperTrader:
         # time — until the close (2317.T, 2026-12-01). Skip that ticker for the
         # rest of the day instead; in-memory only, so a restart allows one retry.
         self._buy_rejected_on: Dict[str, str] = {}
+        # ticker -> {"coid", "day"}: the next SELL for it replaces an order
+        # whose reply was lost and that the broker's order list did not show.
+        # That first order may still exist, so the replacement reads the
+        # position uncached and carries the same client order id (_sell).
+        self._resend: Dict[str, dict] = {}
         # A live order still working this many minutes after submission gets
         # one alert. Orders are never cancelled automatically: a MKT SELL sent
         # in the TSE lunch break legitimately waits up to an hour for the
         # afternoon auction. 0 disables the alert.
         self.pending_order_alert_minutes = config.get("pending_order_alert_minutes", 60)
+        # A live order whose reply was lost (OrderOutcomeUnknown) is tracked
+        # and looked for in the broker's order list on every check. After
+        # this many looks that do not show it, it counts as never placed: a
+        # SELL is sent again, a BUY is not retried that day. One look can
+        # miss an order the list does not show yet; each look delays a
+        # re-sent exit by about a minute.
+        try:
+            self.unconfirmed_order_checks = max(
+                1, int(config.get("unconfirmed_order_checks", 2)))
+        except (TypeError, ValueError):
+            self.unconfirmed_order_checks = 2
         # While a live SELL keeps failing it is retried on every exit check
         # (about once a minute) and each failure used to raise an alert on
         # LINE and email: a stop the broker refused for an hour was 60 alerts,
@@ -445,18 +473,29 @@ class PaperTrader:
             print(f"SELL {ticker} ({reason}) raised {type(exc).__name__}: {exc}")
             print("".join(traceback.format_exception(
                 type(exc), exc, exc.__traceback__)).rstrip())
+            tracked = self.pending_orders.get(ticker)
+            tracked = tracked if tracked and tracked.get("side") == "SELL" else None
+            if tracked:
+                where = (f"The order is at the broker and tracked (id "
+                         f"{tracked.get('order_id') or 'not known yet'}): it is "
+                         f"not sent again, and its fills are booked when its "
+                         f"status can be read")
+            else:
+                where = ("If an order was sent before the error it is not "
+                         "tracked: check the broker's orders")
             self._alert_sell_failure(
                 ticker, reason, "error",
-                f"an unexpected error ({type(exc).__name__}: {exc}). If an "
-                f"order was sent before the error it is not tracked: check "
-                f"the broker's orders. The traceback is in the container log",
-                timestamp)
+                f"an unexpected error ({type(exc).__name__}: {exc}). {where}. "
+                f"The traceback is in the container log",
+                timestamp, retried=not tracked)
         except Exception as e:  # noqa: BLE001
             print(f"SELL {ticker}: the error could not be reported ({e})")
 
     def _alert_sell_failure(self, ticker: str, reason: str, kind: str,
                             detail: str, timestamp: str,
-                            subject: Optional[str] = None) -> None:
+                            subject: Optional[str] = None,
+                            retried: bool = True,
+                            kind_subject: Optional[str] = None) -> None:
         """A live SELL for `ticker` did not go through. `kind` says how:
         "positions" (the broker's positions could not be read, nothing
         sent), "order" (the broker did not confirm the order, or refused
@@ -471,7 +510,10 @@ class PaperTrader:
 
         The exit itself is not slowed down: it is retried on every check.
         The streak ends when shares of the ticker are sold (_book_sell).
-        `subject` replaces the subject of a first alert.
+        `subject` replaces the subject of a first alert, `kind_subject`
+        that of an alert for a new kind of failure. `retried=False`
+        for a failure after which the exit is not sent again at once (an
+        order that is tracked): the alert then does not promise a retry.
         """
         what = f"{reason} SELL for {ticker}" if reason else f"SELL for {ticker}"
         print(f"Live {what} failed: {detail}")
@@ -506,7 +548,7 @@ class PaperTrader:
             subject = subject or f"Live SELL FAILED: {ticker}"
             body = f"{what} failed: {detail}"
         elif new_kind:
-            subject = f"Live SELL failing for a new reason: {ticker}"
+            subject = kind_subject or f"Live SELL failing for a new reason: {ticker}"
             body = (f"{what} is still failing, now for a different reason: "
                     f"{detail}\n{streak['failures']} failed attempts since "
                     f"{streak['since']}.")
@@ -517,7 +559,8 @@ class PaperTrader:
                     f"attempts since {streak['since']}, {streak['unreported']} "
                     f"since the last alert. Latest: {detail}")
         body += ("\nThe position is kept; an exit that is still due is "
-                 "retried on every check (about once a minute).")
+                 "retried on every check (about once a minute)." if retried
+                 else "\nThe position is kept.")
         if repeat > 0:
             body += f" Next alert in {repeat:g} min if it is still failing."
         streak["alerted_at"] = now
@@ -1428,6 +1471,20 @@ class PaperTrader:
                 order_result = self.live_broker.place_order(
                     ticker=ticker, side="BUY", shares=shares, order_type="MKT",
                 )
+            except OrderOutcomeUnknown as e:
+                # Not "rejected": the order may be at the broker. Untracked,
+                # its fill would be shares the ledger does not know, without
+                # a stop.
+                self._track_unconfirmed(
+                    "BUY", ticker, shares, price, e, timestamp,
+                    {"name": name, "score": score, "reasons": reasons, "atr": atr})
+                print(f"Live BUY not confirmed for {ticker}: {e}")
+                self._alert_live(
+                    f"Live BUY not confirmed: {ticker}",
+                    f"BUY {shares} {ticker}: the broker did not answer, so the "
+                    f"order may or may not be there ({e}). {self._looking_note(ticker)}",
+                    echo=False)
+                return None
             except Exception as e:
                 print(f"Live BUY rejected for {ticker}: {e} — not retrying today")
                 self._buy_rejected_on[ticker] = today
@@ -1516,7 +1573,8 @@ class PaperTrader:
         if order is not None:
             if order.get("side") != "BUY" or self.live_broker is None:
                 print(f"SELL {ticker} ({reason}) not sent: {order.get('side')} order "
-                      f"{order.get('order_id')} still working at the broker")
+                      f"{order.get('order_id') or '(not confirmed yet)'} still "
+                      f"working at the broker")
                 return None
             # The rest of a partly filled BUY is still working: an exit wins
             # over finishing the entry, so cancel it and sell once it has ended.
@@ -1534,8 +1592,13 @@ class PaperTrader:
             # the broker was wired in) — on a stale or empty positions reply
             # a stop-loss became a bookkeeping-only close and the shares
             # stayed at the broker, untracked and unprotected.
+            resend = self._resend.get(ticker)
+            if resend and resend.get("day") != timestamp[:10]:
+                del self._resend[ticker]        # another day: an order of its own
+                resend = None
             try:
-                held = self._broker_shares(ticker, want=pos.shares)
+                held = (self._uncached_shares(ticker) if resend
+                        else self._broker_shares(ticker, want=pos.shares))
             except Exception as e:
                 # An order that would not be sent anyway (read-only broker,
                 # market closed) has not failed: no alert for it.
@@ -1550,7 +1613,8 @@ class PaperTrader:
                     f"was sent ({type(e).__name__}: {e})", timestamp)
                 return None
             if held <= 0:
-                self._alert_not_held(ticker, pos.shares, reason, timestamp)
+                self._alert_not_held(ticker, pos.shares, reason, timestamp,
+                                     replacement=bool(resend))
                 return None
             # Never sell more than the broker holds: the excess would be
             # rejected (and re-alerted every cycle) or, with the precautionary
@@ -1562,11 +1626,44 @@ class PaperTrader:
                 self._alert_qty_mismatch(ticker, pos.shares, held, qty, reason, timestamp)
             if self._order_blocked("SELL", ticker):
                 return None
+            # Sent again under the client order id of the order it replaces:
+            # if that one is at the broker after all, the broker refuses a
+            # second order with its id instead of working both.
+            again = {"coid": resend["coid"]} if resend and resend.get("coid") else {}
             try:
                 order_result = self.live_broker.place_order(
                     ticker=ticker, side="SELL", shares=qty, order_type="MKT",
+                    **again,
                 )
+            except OrderOutcomeUnknown as e:
+                self._resend.pop(ticker, None)
+                # Not "not sent": the order may be at the broker, and sending
+                # it again on the next check put a second SELL beside it.
+                self._track_unconfirmed(
+                    "SELL", ticker, qty, price, e, timestamp, {"reason": reason})
+                if resend and getattr(e, "exists", False):
+                    # The broker refused a second order under the id of the
+                    # one this replaces: that one is there, whatever its
+                    # order list shows. Nothing more to send.
+                    title = f"Live SELL is at the broker, not in its order list: {ticker}"
+                    self._alert_sell_failure(
+                        ticker, reason, "exists",
+                        f"the broker refused a second order under the client "
+                        f"order id of the SELL whose reply was lost, so that "
+                        f"first order exists ({e}). It is not sent again. It "
+                        f"stays tracked until the order list shows it or the "
+                        f"trading day ends; check it at the broker",
+                        timestamp, subject=title, kind_subject=title, retried=False)
+                    return None
+                self._alert_sell_failure(
+                    ticker, reason, "unconfirmed",
+                    f"the broker did not answer, so the order may or may not "
+                    f"be there ({e}). {self._looking_note(ticker)}",
+                    timestamp, subject=f"Live SELL not confirmed: {ticker}",
+                    retried=False)
+                return None
             except Exception as e:
+                self._replacement_refused(resend)
                 self._alert_sell_failure(
                     ticker, reason, "order",
                     f"the broker did not confirm the order "
@@ -1574,6 +1671,7 @@ class PaperTrader:
                     timestamp)
                 return None
             if not _broker_status_ok(order_result.get("status", "")):
+                self._replacement_refused(resend)
                 status = order_result.get("status")
                 self._apply_live_order_result(
                     "SELL", ticker, qty, price, order_result, timestamp,
@@ -1582,6 +1680,7 @@ class PaperTrader:
                     ticker, reason, "order",
                     f"the broker answered status={status}", timestamp)
                 return None
+            self._resend.pop(ticker, None)       # the broker took this one
             return self._apply_live_order_result(
                 "SELL", ticker, qty, price, order_result, timestamp,
                 {"reason": reason})
@@ -1610,6 +1709,32 @@ class PaperTrader:
                 print(f"Uncached broker position read for {ticker} failed: {e}")
         return held
 
+    @staticmethod
+    def _replacement_refused(resend: Optional[dict]) -> None:
+        """The broker refused a replacement SELL for a reason of its own.
+        The next attempt is still a replacement (the position is read
+        uncached), but under a new client order id: a refused id may stay
+        registered, and every later attempt under it would be refused as a
+        twin."""
+        if resend:
+            resend["coid"] = ""
+
+    def _uncached_shares(self, ticker: str) -> int:
+        """Shares of `ticker` at the broker by the uncached read only.
+        Raises if it cannot be made.
+
+        For a SELL that replaces an order whose reply was lost. _broker_shares
+        is built not to sell too little (the larger of the cached and the
+        uncached count); here the question is whether the first order filled
+        unseen, and the cached read can still show the shares minutes after
+        they were sold. An adapter without an uncached read has no such
+        cache to distrust.
+        """
+        fresh = getattr(self.live_broker, "get_position_shares", None)
+        if not callable(fresh):
+            return self._broker_shares(ticker)
+        return int(fresh(ticker))
+
     def _alert_qty_mismatch(self, ticker: str, local: int, held: int, qty: int,
                             reason: str, timestamp: str) -> None:
         """Alert (once per ticker per day) that ledger and broker share
@@ -1632,15 +1757,28 @@ class PaperTrader:
             f"(No repeat of this alert today.)")
 
     def _alert_not_held(self, ticker: str, shares: int, reason: str,
-                        timestamp: str) -> None:
+                        timestamp: str, replacement: bool = False) -> None:
         """Alert (once per ticker per day) that a SELL was not sent because
-        the broker does not report the position the ledger holds."""
+        the broker does not report the position the ledger holds.
+        `replacement`: the SELL would have replaced one whose reply was
+        lost, which is then the likely reason the shares are gone."""
         today = timestamp[:10]
         print(f"Live SELL {ticker} ({reason}) not sent: broker reports no position "
               f"(ledger holds {shares}); local position kept")
         if self._not_held_alerted.get(ticker) == today:
             return
         self._not_held_alerted[ticker] = today
+        if replacement:
+            self._alert_live(
+                f"Live SELL blocked, not held at broker: {ticker}",
+                f"{reason} SELL for {ticker} was NOT sent again: the ledger holds "
+                f"{shares} shares but the broker reports none (uncached read). "
+                f"This SELL was to replace one whose reply was lost and that "
+                f"the broker's order list did not show: that first order has "
+                f"most likely filled. Check today's orders and the position at "
+                f"the broker; if the shares are sold, remove {ticker} from the "
+                f"ledger by hand. (No repeat of this alert today.)")
+            return
         self._alert_live(
             f"Live SELL blocked, not held at broker: {ticker}",
             f"{reason} SELL for {ticker} was NOT sent: the ledger holds {shares} "
@@ -1661,6 +1799,7 @@ class PaperTrader:
         proceeds = price * shares
         self.cash += proceeds - commission
         # Shares were sold: whatever kept the SELL from going through is over.
+        self._resend.pop(ticker, None)
         streak = self._sell_failing.pop(ticker, None)
         if streak:
             print(f"Live SELL {ticker}: filled after {streak['failures']} "
@@ -1705,6 +1844,50 @@ class PaperTrader:
         that never arrived. Now only filled shares are booked, at the fill
         price; a remainder that is still working is kept in pending_orders.
         """
+        order = {
+            "order_id": str(result.get("order_id") or ""),
+            "side": side,
+            "shares": int(ordered),
+            "filled": 0,
+            "filled_value": 0.0,
+            "signal_price": float(signal_price),
+            "submitted_at": timestamp,
+        }
+        order.update(meta)
+        try:
+            return self._book_order_reply(side, ticker, ordered, signal_price,
+                                          result, timestamp, order)
+        except Exception:
+            self._keep_unbooked_order(side, ticker, ordered, result, order)
+            raise
+
+    def _keep_unbooked_order(self, side: str, ticker: str, ordered: int,
+                             result: dict, order: dict) -> None:
+        """Booking the broker's reply to a just-placed order raised. The
+        order is at the broker, so it is tracked: the next check then asks
+        for its status instead of sending it again. _book_fill advances the
+        order's filled count before it books, so a later poll does not book
+        the same fill twice. Never raises (the caller re-raises the error
+        that brought it here)."""
+        try:
+            status = str(result.get("status") or "").lower()
+            exists = order["order_id"] or status in _BROKER_WORKING_STATUSES
+            if (exists and status not in _BROKER_TERMINAL_STATUSES
+                    and order["filled"] < int(ordered)
+                    and ticker not in self.pending_orders):
+                self.pending_orders[ticker] = order
+                print(f"Live {side} {ticker}: the broker's reply could not be "
+                      f"booked; order {order['order_id'] or '(no id)'} is tracked "
+                      f"so that it is not sent again")
+            self._save_soft()
+        except Exception as e:  # noqa: BLE001
+            print(f"Live {side} {ticker}: the unbooked order could not be tracked ({e})")
+
+    def _book_order_reply(self, side: str, ticker: str, ordered: int,
+                          signal_price: float, result: dict, timestamp: str,
+                          order: dict) -> Optional[dict]:
+        """_apply_live_order_result without the safety net: read the reply,
+        book what filled, track what is still working."""
         status = result.get("status") or ""
         filled = max(0, min(int(float(result.get("filled_shares") or 0)), int(ordered)))
         if status.lower() == "filled" and filled == 0:
@@ -1720,16 +1903,6 @@ class PaperTrader:
         elif filled > 0 and abs(avg - signal_price) > 1e-9:
             print(f"Live {side} fill drift {ticker}: signal ¥{signal_price:,.2f} → "
                   f"fill ¥{avg:,.2f}")
-        order = {
-            "order_id": str(result.get("order_id") or ""),
-            "side": side,
-            "shares": int(ordered),
-            "filled": 0,
-            "filled_value": 0.0,
-            "signal_price": float(signal_price),
-            "submitted_at": timestamp,
-        }
-        order.update(meta)
         trade = self._book_fill(ticker, order, filled, avg * filled, timestamp)
         if filled < ordered:
             status_l = status.lower()
@@ -1808,7 +1981,12 @@ class PaperTrader:
         trades: List[dict] = []
         changed = False
         for ticker, order in list(self.pending_orders.items()):
-            booked, order_changed = self._poll_order(ticker, order, timestamp)
+            try:
+                booked, order_changed = self._poll_order(ticker, order, timestamp)
+            except Exception as e:  # noqa: BLE001
+                # One order must not keep the others from being followed,
+                # nor the exit check that runs after this poll from running.
+                booked, order_changed = [], self._report_poll_error(ticker, order, e)
             trades.extend(booked)
             changed |= order_changed
         if changed:
@@ -1827,7 +2005,12 @@ class PaperTrader:
         """
         changed = False
         if not order.get("order_id"):
-            changed |= self._adopt_order_id(ticker, order)
+            if order.get("unconfirmed"):
+                if self._resolve_unconfirmed(ticker, order, timestamp):
+                    return [], True      # not at the broker: no longer tracked
+                changed = True           # found, or one more look counted
+            else:
+                changed |= self._adopt_order_id(ticker, order)
         label = f"Live {order['side']} order {order.get('order_id') or '(no id)'} for {ticker}"
         st, err = {}, None
         if order.get("order_id"):
@@ -1841,12 +2024,18 @@ class PaperTrader:
 
         trade = None
         if status:
-            cum = max(0, min(int(float(st.get("filled_shares") or 0)), order["shares"]))
+            try:
+                cum = max(0, min(int(float(st.get("filled_shares") or 0)), order["shares"]))
+                avg = float(st.get("avg_fill_price") or 0)
+            except (TypeError, ValueError, OverflowError) as e:
+                # Numbers that cannot be read are a failed read, not a reason
+                # to stop following the order (or the orders after it).
+                err, status = e, ""
+        if status:
             if status.lower() == "filled" and cum == 0:
                 cum = order["shares"]  # Filled means fully filled (see place_order)
             before = order["filled"]
-            trade = self._book_cumulative(ticker, order, cum,
-                                          float(st.get("avg_fill_price") or 0),
+            trade = self._book_cumulative(ticker, order, cum, avg,
                                           status, label, timestamp)
             changed |= order["filled"] != before
 
@@ -1899,6 +2088,13 @@ class PaperTrader:
                 ticker, order.get("reason", ""), "ended", detail, timestamp,
                 subject=f"Live SELL order ended unfilled: {ticker}")
             return
+        if order["filled"] == 0:
+            # A BUY (a SELL returned above) that the broker took and ended:
+            # the next signal would send the same order again, every cycle,
+            # with an alert each.
+            day = order["submitted_at"][:10]
+            self._buy_rejected_on[ticker] = day
+            detail += f" No further {ticker} BUY is sent on {day}."
         self._alert_live(f"Live {order['side']} order ended unfilled: {ticker}",
                          detail)
 
@@ -1929,8 +2125,9 @@ class PaperTrader:
                 f"No longer tracked; ledger left as is — run reconcile.")
             return None, True
         order["check_failures"] = 0
-        row = next((o for o in rows
-                    if str(o.get("order_id") or "") == order["order_id"]), None)
+        # An order tracked without an id must not match a row that has none.
+        row = next((o for o in rows if order["order_id"]
+                    and str(o.get("order_id") or "") == order["order_id"]), None)
         row_status = (row or {}).get("status") or ""
         if row is not None and row_status.lower() not in _BROKER_TERMINAL_STATUSES:
             print(f"{label}: from {order['submitted_at'][:10]} but still listed as "
@@ -1955,27 +2152,248 @@ class PaperTrader:
             f"tracked; ledger left as is — run reconcile.")
         return None, True
 
-    def _adopt_order_id(self, ticker: str, order: dict) -> bool:
-        """Find the id of a tracked order that was accepted without one, in
-        the broker's order list (same ticker and side; a single working
-        match, else a single match of any status). True if adopted."""
+    def _find_order_row(self, ticker: str, order: dict):
+        """Look for a tracked order that has no id in the broker's order
+        list. Returns (row or None, whether the list could be read).
+
+        The client order id decides when both the order and the list carry
+        it: a row with the same one is the order, a row with a different one
+        is not. Otherwise: same ticker and side, a single working match,
+        else a single match of any status.
+
+        For an order whose reply was lost (`unconfirmed`) that last step is
+        too generous: an order of the same day that has ended would be taken
+        for it, and its fill booked a second time or its end taken for this
+        order's. Without a matching client order id such an order is only a
+        single working row of the same size, or failing that a single
+        filled row of the same size on a day without a booked fill of that
+        side for the ticker; anything else is "not there".
+        """
         try:
             rows = self.live_broker.get_orders() or []
         except Exception as e:
             print(f"Live {order['side']} {ticker}: order list unavailable ({e})")
-            return False
+            return None, False
+        rows = [o for o in rows if o.get("order_id")]
+        coid = order.get("coid") or ""
+        if coid:
+            mine = [o for o in rows if o.get("coid") == coid]
+            if len(mine) == 1:
+                return mine[0], True
+            rows = [o for o in rows if not o.get("coid") or o.get("coid") == coid]
         cands = [o for o in rows
-                 if o.get("ticker") == ticker and o.get("order_id")
+                 if o.get("ticker") == ticker
                  and (o.get("side") or "").upper() == order["side"]]
         working = [o for o in cands
                    if (o.get("status") or "").lower() in _BROKER_WORKING_STATUSES]
-        pick = working or cands
-        if len(pick) != 1:
+        if order.get("unconfirmed"):
+            size = int(order["shares"])
+            pick = [o for o in working if self._row_shares(o) == size]
+            if not pick:
+                # A market order has usually filled by the first look. A
+                # filled row of its size is taken for it (if it is the only
+                # one, as below), unless the ledger booked a fill of that
+                # side for the ticker that day: then the row may be the
+                # order behind that fill.
+                day = order["submitted_at"][:10]
+                if not self._booked_on(ticker, order["side"], day):
+                    pick = [o for o in cands
+                            if (o.get("status") or "").lower() == "filled"
+                            and self._row_shares(o) == size]
+        else:
+            pick = working or cands
+        return (pick[0] if len(pick) == 1 else None), True
+
+    def _booked_on(self, ticker: str, side: str, day: str) -> bool:
+        """True if the ledger booked a fill of `side` for `ticker` on `day`."""
+        return any(tr.get("ticker") == ticker and tr.get("action") == side
+                   and str(tr.get("timestamp") or "")[:10] == day
+                   for tr in self.trade_log)
+
+    @staticmethod
+    def _row_shares(row: dict) -> int:
+        try:
+            return int(float(row.get("shares") or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def _adopt_order_id(self, ticker: str, order: dict) -> bool:
+        """Find the id of a tracked order that was accepted without one, in
+        the broker's order list (see _find_order_row). True if adopted."""
+        row, _ = self._find_order_row(ticker, order)
+        if row is None:
             return False
-        order["order_id"] = str(pick[0]["order_id"])
+        order["order_id"] = str(row["order_id"])
         print(f"Live {order['side']} {ticker}: found order id {order['order_id']} "
               f"in the broker's order list")
         return True
+
+    def _looking_note(self, ticker: str) -> str:
+        return (f"It is looked for in the broker's order list on the next "
+                f"checks. No other {ticker} order is sent until it is found "
+                f"there, or {self.unconfirmed_order_checks} look(s) have not "
+                f"shown it.")
+
+    def _track_unconfirmed(self, side: str, ticker: str, shares: int,
+                           signal_price: float, exc: BaseException,
+                           timestamp: str, meta: dict) -> None:
+        """Track an order whose place_order call ended without an answer
+        (OrderOutcomeUnknown). It may be at the broker. While it is tracked
+        no other order for the ticker is sent; poll_pending_orders looks for
+        it in the broker's order list (_resolve_unconfirmed)."""
+        order = {
+            "order_id": "",
+            "side": side,
+            "shares": int(shares),
+            "filled": 0,
+            "filled_value": 0.0,
+            "signal_price": float(signal_price),
+            "submitted_at": timestamp,
+            "unconfirmed": True,
+            "coid": getattr(exc, "coid", "") or "",
+            "absent_checks": 0,
+        }
+        if getattr(exc, "exists", False):
+            order["exists"] = True      # the broker named its id as known
+        order.update(meta)
+        self.pending_orders[ticker] = order
+        self._save_soft()
+
+    def _resolve_unconfirmed(self, ticker: str, order: dict, timestamp: str) -> bool:
+        """One look for an order whose reply was lost. True when it has been
+        dropped as not placed.
+
+        Found in the broker's order list: it gets its id and is followed
+        like any working order (a fill it already had is booked by the
+        status read that follows). Not found: one more look is counted, and
+        after unconfirmed_order_checks of them, each at least
+        _UNCONFIRMED_LOOK_GAP_S after the one before, the order counts as
+        not placed. A list that cannot be read counts as no look at all.
+
+        A SELL is then dropped and sent again by the next exit check, which
+        reads the position uncached and re-uses the client order id (_sell):
+        a first order that filled unseen leaves nothing to sell, and one
+        that is still working is refused a twin by the broker.
+
+        A BUY is not dropped. It is not sent again that day anyway, so
+        giving up early would only free its slot; kept, a fill that shows up
+        later is still booked instead of leaving shares without a stop. It
+        ends with the trading day (_resolve_past_day). Nor is a SELL the
+        broker itself said exists (`exists`: it refused a second order under
+        the same client order id).
+        """
+        side = order["side"]
+        row, readable = self._find_order_row(ticker, order)
+        if row is not None:
+            order["order_id"] = str(row["order_id"])
+            for key in ("unconfirmed", "absent_checks", "looked_at", "absent_alerted"):
+                order.pop(key, None)
+            found = (f"The {side} for {ticker} whose reply was lost is at the "
+                     f"broker as order {order['order_id']} (status "
+                     f"{row.get('status') or 'not given'}). It is followed like "
+                     f"any working order; nothing was sent twice.")
+            print(found)
+            self._alert_live(f"Live {side} order found at the broker: {ticker}",
+                             found, echo=False)
+            return False
+        if not readable:
+            self._alert_if_unresolved(ticker, order, timestamp)
+            return False
+        if not self._look_counts(order, timestamp):
+            return False
+        order["absent_checks"] = order.get("absent_checks", 0) + 1
+        need = self.unconfirmed_order_checks
+        if order["absent_checks"] < need:
+            print(f"Live {side} {ticker}: the order whose reply was lost is not in "
+                  f"the broker's order list (look {order['absent_checks']}/{need})")
+            return False
+        if order.get("exists"):
+            return False        # the broker said it is there; alerted when tracked
+        if side == "BUY":
+            if not order.get("absent_alerted"):
+                order["absent_alerted"] = True
+                kept = (f"The BUY for {ticker} whose reply was lost is not in the "
+                        f"broker's order list after {need} look(s). It probably "
+                        f"was not placed. It stays tracked until the end of the "
+                        f"trading day, so that a fill that shows up after all is "
+                        f"booked; no other {ticker} order is sent meanwhile.")
+                print(kept)
+                self._alert_live(f"Live BUY still not confirmed: {ticker}", kept,
+                                 echo=False)
+            return False
+        del self.pending_orders[ticker]
+        self._resend[ticker] = {"coid": order.get("coid") or "", "day": timestamp[:10]}
+        self._alert_sell_failure(
+            ticker, order.get("reason", ""), "absent",
+            f"the SELL whose reply was lost is not in the broker's order list "
+            f"({need} look(s)), so it counts as not placed. It is sent again on "
+            f"the next check, for what an uncached read shows the broker "
+            f"holds and under the same client order id",
+            timestamp, subject=f"Live SELL was not placed, sending again: {ticker}",
+            kind_subject=f"Live SELL was not placed, sending again: {ticker}")
+        return True
+
+    def _alert_if_unresolved(self, ticker: str, order: dict, timestamp: str) -> None:
+        """One alert when an order whose reply was lost can still not be
+        looked for _UNCONFIRMED_ALERT_MIN minutes after it was sent."""
+        if order.get("unresolved_alerted"):
+            return
+        sent = self._parse_timestamp(order["submitted_at"])
+        now = self._parse_timestamp(timestamp)
+        if sent is None or now is None:
+            return
+        minutes = (now - sent).total_seconds() / 60
+        if minutes < _UNCONFIRMED_ALERT_MIN:
+            return
+        order["unresolved_alerted"] = True
+        side = order["side"]
+        self._alert_live(
+            f"Live {side} order cannot be looked for: {ticker}",
+            f"The {side} for {ticker} whose reply was lost {minutes:.0f} min ago "
+            f"can still not be looked for: the broker's order list cannot be "
+            f"read. No other {ticker} order is sent meanwhile"
+            + (", its stop included" if side == "SELL" else "")
+            + ". Check the order and the position at the broker.",
+            echo=False)
+
+    def _look_counts(self, order: dict, timestamp: str) -> bool:
+        """Whether a look that did not find the order counts towards
+        unconfirmed_order_checks (see _UNCONFIRMED_LOOK_GAP_S). A time that
+        cannot be read, or a clock that went backwards, counts: waiting
+        must not go on for ever because of a timestamp."""
+        now = self._parse_timestamp(timestamp)
+        last = self._parse_timestamp(order.get("looked_at") or order["submitted_at"])
+        if (now is not None and last is not None
+                and 0 <= (now - last).total_seconds() < _UNCONFIRMED_LOOK_GAP_S):
+            return False
+        order["looked_at"] = timestamp
+        return True
+
+    def _report_poll_error(self, ticker: str, order: dict, exc: BaseException) -> bool:
+        """Following a tracked order raised. Log it every time, alert and
+        print the traceback once per order. The order stays tracked. True
+        if the order changed (the alert flag). Never raises."""
+        label = (f"Live {order.get('side')} order "
+                 f"{order.get('order_id') or '(no id)'} for {ticker}")
+        try:
+            print(f"{label}: could not be followed ({type(exc).__name__}: {exc}); "
+                  f"still tracked")
+            if order.get("poll_error_alerted"):
+                return False
+            order["poll_error_alerted"] = True
+            print("".join(traceback.format_exception(
+                type(exc), exc, exc.__traceback__)).rstrip())
+            self._alert_live(
+                f"Live {order.get('side')} order cannot be followed: {ticker}",
+                f"{label}: reading its status raised {type(exc).__name__}: {exc}. "
+                f"It stays tracked, so no other {ticker} order is sent, a stop "
+                f"for it included, until it can be followed again. Check the "
+                f"order at the broker. (No repeat of this alert for this order; "
+                f"the traceback is in the container log.)", echo=False)
+            return True
+        except Exception as e:  # noqa: BLE001
+            print(f"{label}: the error could not be reported ({e})")
+            return False
 
     def _cancel_working_buy(self, ticker: str, order: dict, reason: str,
                             timestamp: str) -> bool:
@@ -2035,7 +2453,9 @@ class PaperTrader:
         """Alert once when an order has been working for
         pending_order_alert_minutes. Returns True if the order was updated."""
         limit = self.pending_order_alert_minutes
-        if not limit or order.get("alerted"):
+        # An order whose reply was lost is not known to be working: it has
+        # alerts of its own (_resolve_unconfirmed).
+        if not limit or order.get("alerted") or order.get("unconfirmed"):
             return False
         sent = self._parse_timestamp(order["submitted_at"])
         now = self._parse_timestamp(timestamp)

@@ -31,9 +31,13 @@ run once OAuth activation completes. Marked with `# VERIFY` where relevant.
 
 from __future__ import annotations
 
+import json
 import threading
 import time
+from contextlib import contextmanager
 from typing import Optional
+
+from . import OrderOutcomeUnknown
 
 # IBKR live market-data field codes for the snapshot endpoint.
 _FLD_LAST = "31"
@@ -46,6 +50,73 @@ _TERMINAL_STATUSES = {"Filled", "Cancelled", "ApiCancelled", "Inactive", "Reject
 # request itself is immediate; the thread ends at once unless it is in the
 # middle of a request, and then as soon as that request returns.
 _TICKLER_STOP_TIMEOUT_S = 2.0
+
+
+def _error_in_body(text: str) -> bool:
+    """True if an ibind HTTP error message ends in a JSON body with an
+    "error" entry (ibind appends the response text after the last " :: ")."""
+    try:
+        body = json.loads(text.rsplit(" :: ", 1)[-1])
+    except ValueError:
+        return False
+    return isinstance(body, dict) and "error" in body
+
+
+def _names_known_order_id(text: str) -> bool:
+    """True for the broker's answer to an order whose client order id it
+    already has ("Order couldn't be submitted: Local order ID=..."; ibind
+    turns one wording of it into "Orders are already registered")."""
+    return "Local order ID" in text or "already registered" in text
+
+
+def _order_refused(exc: BaseException) -> bool:
+    """True when an error from the order request is the broker saying that
+    it did not take the order. Anything else leaves the outcome open: the
+    request may have arrived and only the answer is missing or unreadable.
+
+    This is only sound because place_order sends each request once (see
+    _sent_once): with ibind's own re-sending, the error that comes out is
+    the answer to the last attempt and says nothing about the first.
+
+    A refusal is: an HTTP 4xx, an HTTP 500 whose body carries an error, an
+    error in the body of a 200 reply, or a confirmation prompt that was
+    answered "no". Never a refusal: any error naming the client order id as
+    already known ("Local order ID", "already registered"), because then an
+    order with that id exists.
+    """
+    text = str(exc)
+    if _names_known_order_id(text):
+        return False
+    name = type(exc).__name__
+    if name == "ExternalBrokerError":
+        code = getattr(exc, "status_code", None)
+        if code is None:
+            return "While handling questions an error was returned" in text
+        if 400 <= code < 500:
+            return True
+        return code == 500 and _error_in_body(text)
+    return name == "RuntimeError" and "was not given a positive reply" in text
+
+
+@contextmanager
+def _sent_once(client):
+    """ibind re-sends a request that timed out or lost its connection, up to
+    three more times, the order POST and the confirming replies included.
+    While an order is being placed that is switched off: a timeout must come
+    out as a timeout, not as the broker's answer to a second copy of the
+    request ("already exists", an HTTP 500), which would read as a refusal
+    while the first copy went through. `_max_retries` is ibind's private
+    attribute (0.2.3, pinned in requirements.lock); a client without it is
+    left alone."""
+    saved = getattr(client, "_max_retries", None)
+    switch = isinstance(saved, int) and not isinstance(saved, bool)
+    if switch:
+        client._max_retries = 0
+    try:
+        yield
+    finally:
+        if switch:
+            client._max_retries = saved
 
 
 def _parse_fill(sd: dict) -> tuple[int, float]:
@@ -376,12 +447,18 @@ class IBKRWebAPIBroker:
     def place_order(
         self, ticker: str, side: str, shares: int,
         order_type: str = "MKT", limit_price: Optional[float] = None,
-        outside_rth: bool = False,
+        outside_rth: bool = False, coid: Optional[str] = None,
     ) -> dict:
         """Place a buy/sell order. Returns broker fill info (same shape as
         IBKRBroker.place_order):
             {order_id, perm_id, status, ticker, side, shares,
              filled_shares, avg_fill_price}
+
+        Raises OrderOutcomeUnknown when the request was made and the error
+        is not the broker's refusal (see _order_refused): the order may be
+        there. `coid` re-uses a client order id, for sending again an order
+        whose first copy may exist: the broker is expected to refuse a
+        second order under the same id (VERIFY).
         """
         self._refuse_if_readonly(f"{side} {shares} {ticker}")
         from ibind import OrderRequest
@@ -400,8 +477,8 @@ class IBKRWebAPIBroker:
             raise ValueError("LMT order requires limit_price")
 
         conid = self._resolve_conid(ticker)
-        # coid: unique client order id so retries don't double-submit.
-        coid = f"kt-{conid}-{int(time.time())}"
+        # coid: client order id, unique per order unless the caller re-sends one.
+        coid = coid or f"kt-{conid}-{int(time.time())}"
         order = OrderRequest(
             conid=conid,
             side=action,
@@ -415,21 +492,41 @@ class IBKRWebAPIBroker:
         )
 
         with self._lock:
-            res = client.place_order(order, self._answers(), account_id=self.account_id)
-            data = res.data if hasattr(res, "data") else res
-            first = data[0] if isinstance(data, (list, tuple)) and data else data
-            order_id = str(
-                (first or {}).get("order_id")
-                or (first or {}).get("orderId")
-                or (first or {}).get("id")
-                or ""
-            )
+            # From here on the request may reach the broker. An error that
+            # does not say whether it did must not look like "not sent": the
+            # ledger would send the order again on its next check.
+            try:
+                with _sent_once(client):
+                    res = client.place_order(order, self._answers(), account_id=self.account_id)
+            except Exception as e:
+                if _order_refused(e):
+                    raise
+                raise OrderOutcomeUnknown(
+                    f"{type(e).__name__}: {e}", coid=coid,
+                    exists=_names_known_order_id(str(e))) from e
+            # The broker answered without an error. Nothing below may turn
+            # that into "not sent" either.
+            try:
+                data = res.data if hasattr(res, "data") else res
+                first = data[0] if isinstance(data, (list, tuple)) and data else data
+                order_id = str(
+                    (first or {}).get("order_id")
+                    or (first or {}).get("orderId")
+                    or (first or {}).get("id")
+                    or ""
+                )
+                status = (first or {}).get("order_status") or (first or {}).get("status") or ""
+            except Exception as e:
+                raise OrderOutcomeUnknown(
+                    f"the broker's reply to the order could not be read "
+                    f"({type(e).__name__}: {e})", coid=coid) from e
 
             # Poll for a terminal status (~10s), like the TWS-API adapter.
             # Always query order_status at least once: the place_order reply
             # carries no fill fields, so breaking on a terminal status there
-            # would report 0 filled at price 0.
-            status = (first or {}).get("order_status") or (first or {}).get("status") or ""
+            # would report 0 filled at price 0. A status reply that cannot be
+            # read or parsed is skipped like one that did not arrive: the
+            # order is returned as accepted and the ledger follows it.
             filled = 0
             avg_price = 0.0
             polled = False
@@ -440,11 +537,13 @@ class IBKRWebAPIBroker:
                 try:
                     st = client.order_status(order_id)
                     sd = st.data if hasattr(st, "data") else st
+                    seen = sd.get("order_status") or sd.get("status") or status
+                    got = _parse_fill(sd)
                 except Exception:
                     continue
                 polled = True
-                status = sd.get("order_status") or sd.get("status") or status
-                filled, avg_price = _parse_fill(sd)
+                status = seen
+                filled, avg_price = got
 
         # A Filled order is fully filled by definition; if the reply still
         # lacks a parseable quantity, trust the status rather than reporting
@@ -617,6 +716,10 @@ class IBKRWebAPIBroker:
             filled = int(float(o.get("filledQuantity") or o.get("cumFill") or 0) or 0)
             out.append({
                 "order_id": str(o.get("orderId") or o.get("order_id") or ""),
+                # The client order id we sent, if the row carries it: it
+                # tells our order from another one for the same ticker.
+                "coid": str(o.get("order_ref") or o.get("orderRef")
+                            or o.get("cOID") or ""),  # VERIFY: key name
                 "ticker": self._ticker_from_position(o),
                 "side": (o.get("side") or "").upper(),
                 "shares": total,
