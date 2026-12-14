@@ -161,7 +161,7 @@ class IBKRBroker:
     def place_order(
         self, ticker: str, side: str, shares: int,
         order_type: str = "MKT", limit_price: Optional[float] = None,
-        outside_rth: bool = False,
+        outside_rth: bool = False, coid: Optional[str] = None,
     ) -> dict:
         """Place a buy/sell order. Returns a dict with the broker fill info.
 

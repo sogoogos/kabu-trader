@@ -2097,8 +2097,12 @@ class ExitLoopTests(_LedgerCase):
     """One position's exit raising must not keep the others' from going
     out. It used to: the stop behind it was never sent."""
 
-    # Accepted, with a fill count nothing can parse: booking it raises.
+    # Accepted, with a fill count nothing can parse: booking it raises. The
+    # order is at the broker, so it is tracked (#63).
     POISON = {"order_id": "1", "status": "Submitted", "filled_shares": "n/a"}
+    # The same for an order that has ended: nothing to track, and the exit
+    # is tried again on the next check.
+    POISON_ENDED = {"order_id": "1", "status": "Cancelled", "filled_shares": "n/a"}
 
     def _two(self, first, second):
         b = _PerTicker({first[0]: first[1], second[0]: second[1]})
@@ -2121,7 +2125,7 @@ class ExitLoopTests(_LedgerCase):
         (subject, body), = self.alerts()
         self.assertEqual(subject, "[kabu-trader] Live SELL FAILED: 1111.T")
         self.assertIn("stop_loss SELL for 1111.T failed: an unexpected error (ValueError", body)
-        self.assertIn("it is not tracked: check the broker's orders", body)
+        self.assertIn("The order is at the broker and tracked (id 1)", body)
         log = self.out.getvalue()
         self.assertIn("SELL 1111.T (stop_loss) raised ValueError", log)
         self.assertIn("Traceback (most recent call last)", log)
@@ -2134,13 +2138,22 @@ class ExitLoopTests(_LedgerCase):
         self.assertEqual(sorted(saved["positions"]), ["1111.T"])
 
     def test_the_error_alert_is_limited_like_any_failing_sell(self):
-        b, t = self._two(("1111.T", self.POISON), ("2222.T", FILLED))
+        b, t = self._two(("1111.T", self.POISON_ENDED), ("2222.T", FILLED))
         for i in range(31):
             self._check(t, i)
         self.assertEqual(self.subjects(), [
             "[kabu-trader] Live SELL FAILED: 1111.T",
             "[kabu-trader] Live SELL still failing: 1111.T (31 attempts)",
         ])
+        self.assertIn("it is not tracked: check the broker's orders", self.alerts()[0][1])
+        self.assertEqual([o["ticker"] for o in b.placed].count("1111.T"), 31)
+
+    def test_an_order_that_is_at_the_broker_is_not_sent_again_after_the_error(self):
+        b, t = self._two(("1111.T", self.POISON), ("2222.T", FILLED))
+        for i in range(31):
+            self._check(t, i)
+        self.assertEqual([o["ticker"] for o in b.placed], ["1111.T", "2222.T"])
+        self.assertEqual(self.subjects(), ["[kabu-trader] Live SELL FAILED: 1111.T"])
 
     def test_an_exit_that_starts_raising_is_a_new_kind_of_failure(self):
         # Refused for five minutes (one alert), then the reply cannot be
