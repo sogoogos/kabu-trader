@@ -340,6 +340,33 @@ Or use environment variable: `export OPENAI_API_KEY="sk-..."`
 - **SELL** when composite score <= -4
 - **STRONG SELL** when composite score <= -7 (LINE notification sent)
 
+### Blocked BUYs
+
+A BUY or STRONG BUY is turned into HOLD, and nothing is bought, when a gate
+blocks it: the market-regime filter (`regime_filter_enabled`: US overnight
+drop, VIX level, index below its moving average), the ML veto
+(`buy_veto_ml_proba_below`), or the overbought veto (`buy_veto_overbought`:
+RSI above `rsi_overbought`, or price above the upper Bollinger Band). SELL
+signals are never blocked.
+
+A blocked BUY is a HOLD, so it is in no alert and not in the signal list of
+`signals.json`. To tell a day on which nothing scored high enough from a day
+on which the gates blocked what did, the monitor prints one line per full
+cycle and writes the same counts to `signals.json` under `summary`:
+
+```text
+Signals: 398 of 403 analysed, STRONG_BUY 1, BUY 12, SELL 30, STRONG_SELL 2, HOLD 353 (blocked BUYs 9: regime 0, ML 4, RSI 5, Bollinger 2); regime risk-on
+```
+
+- `398 of 403 analysed`: a ticker whose data was not fetched, or that has
+  fewer than 30 bars, is skipped. A number well below the watchlist is a data
+  problem, not a quiet market.
+- `BUY` and `STRONG_BUY` are the signals left after the gates; the blocked
+  ones are counted under `HOLD`. One BUY can be blocked by several gates, so
+  the gates can add up to more than `blocked BUYs`.
+- The line ends in `risk-off`, `risk-on` or `filter off`. `risk-on` is also
+  what a filter that could not fetch its inputs reports: it fails open.
+
 ## Risk Management
 
 | Parameter | Default | Description |

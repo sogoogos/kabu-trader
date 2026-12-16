@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 import json
 import traceback
+from collections import Counter
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -21,7 +22,7 @@ from rich.panel import Panel
 from rich.text import Text
 
 from .data_fetcher import DataFetcher
-from .strategy import SwingCompositeStrategy, Signal
+from .strategy import SwingCompositeStrategy, Signal, VETO_KINDS
 from .notifier import LineNotifier
 from .email_notifier import EmailNotifier
 from .llm_sentiment import LLMSentimentAnalyzer
@@ -89,6 +90,8 @@ class Monitor:
         self.strategy = SwingCompositeStrategy(self.strategy_params, self.benchmark_name)
         self.console = Console()
         self.alerts: List[dict] = []
+        # What the last full cycle's signals came to (_summarise_signals).
+        self.signal_summary: Optional[dict] = None
         self.tz = ZoneInfo(self.monitor_config["timezone"])
         self.line = LineNotifier(
             config.get("line", {}),
@@ -1113,11 +1116,13 @@ class Monitor:
         data = self.fetcher.fetch_multiple(self.watchlist, days=180, interval="1d")
         self._fast_stop_tick()
 
+        counts = Counter()
         for ticker, df in data.items():
             self._fast_stop_tick()
             if len(df) < 30:
                 continue
             signal = self.strategy.get_latest_signal(df, ticker)
+            self._count_signal(counts, signal)
             if signal.signal != Signal.HOLD:
                 is_strong = signal.signal in (Signal.STRONG_BUY, Signal.STRONG_SELL)
                 self.alerts.append({
@@ -1131,7 +1136,68 @@ class Monitor:
                     "notify": is_strong,
                 })
 
+        self.signal_summary = self._summarise_signals(counts)
         self._persist_signals()
+
+    @staticmethod
+    def _count_signal(counts: Counter, signal) -> None:
+        """Add one analysed ticker to the cycle's signal count. Never raises:
+        the count is for the log and signals.json and must not cost a cycle."""
+        try:
+            name = signal.signal.name
+            if name not in Signal.__members__:
+                return
+            counts["analysed"] += 1
+            counts[name] += 1
+            origin = signal.vetoed_from
+            if origin in ("BUY", "STRONG_BUY"):
+                counts["blocked"] += 1
+                counts["blocked:" + origin] += 1
+                for kind in signal.veto_kinds:
+                    counts["by:" + kind] += 1
+        except Exception:  # noqa: BLE001 - best effort
+            pass
+
+    def _summarise_signals(self, counts: Counter) -> Optional[dict]:
+        """What a full cycle's signals came to: the tickers analysed out of
+        the watchlist, the signals by kind, and the BUYs the veto turned into
+        HOLD, by gate (one BUY can be blocked by several gates, so the gates
+        can add up to more than the BUYs blocked). Printed as one line and
+        written to signals.json, so that a day without a BUY can be told
+        apart: nothing scored high enough, the gates blocked what did, or the
+        data did not come (a ticker that was not fetched, or has fewer than
+        30 bars, is skipped). A blocked BUY is otherwise a HOLD that leaves
+        no trace. None if it cannot be built; never raises."""
+        try:
+            params = getattr(self.strategy, "params", None) or {}
+            enabled = bool(params.get("regime_filter_enabled", False))
+            risk_off = bool(getattr(self.strategy, "regime_risk_off", False))
+            watchlist = len(self.watchlist)
+            summary = {
+                "watchlist": watchlist,
+                "analysed": counts["analysed"],
+                "skipped": max(0, watchlist - counts["analysed"]),
+                "signals": {name: counts[name]
+                            for name in ("STRONG_BUY", "BUY", "HOLD", "SELL", "STRONG_SELL")},
+                "buy_blocked": counts["blocked"],
+                "strong_buy_blocked": counts["blocked:STRONG_BUY"],
+                "blocked_by": {kind: counts["by:" + kind] for kind in VETO_KINDS},
+                "regime_filter_enabled": enabled,
+                "regime_risk_off": risk_off,
+            }
+            kinds = summary["signals"]
+            gates = summary["blocked_by"]
+            regime = ("risk-off" if risk_off else "risk-on") if enabled else "filter off"
+            print(f"Signals: {summary['analysed']} of {watchlist} analysed, "
+                  f"STRONG_BUY {kinds['STRONG_BUY']}, BUY {kinds['BUY']}, SELL {kinds['SELL']}, "
+                  f"STRONG_SELL {kinds['STRONG_SELL']}, HOLD {kinds['HOLD']} "
+                  f"(blocked BUYs {summary['buy_blocked']}: regime {gates['regime']}, "
+                  f"ML {gates['ml']}, RSI {gates['rsi']}, Bollinger {gates['bollinger']}); "
+                  f"regime {regime}")
+            return summary
+        except Exception as e:  # noqa: BLE001 - best effort
+            print(f"Signal summary unavailable: {type(e).__name__}: {e}")
+            return None
 
     def _persist_signals(self):
         """Write the current watchlist signals to state_dir/signals.json.
@@ -1160,6 +1226,11 @@ class Monitor:
                     for a in self.alerts
                 ],
             }
+            # The cycle's count of signals and blocked BUYs (see
+            # _summarise_signals); readers that do not know the key ignore it.
+            summary = getattr(self, "signal_summary", None)
+            if summary is not None:
+                payload["summary"] = summary
             tmp = self.state_dir_path / "signals.json.tmp"
             final = self.state_dir_path / "signals.json"
             tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
