@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pandas as pd
 import numpy as np
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import List, Optional, Tuple
 
@@ -19,6 +19,10 @@ class Signal(Enum):
     STRONG_SELL = -2
 
 
+# The gates of _buy_veto_gates, in the order they are checked.
+VETO_KINDS = ("regime", "ml", "rsi", "bollinger")
+
+
 @dataclass
 class TradeSignal:
     """A trading signal with metadata."""
@@ -31,6 +35,12 @@ class TradeSignal:
     # ATR at signal time, used by the trader to size a volatility-scaled stop.
     # None when indicators couldn't produce it (too few bars).
     atr: Optional[float] = None
+    # Set when get_latest_signal turned a BUY / STRONG_BUY into HOLD: the
+    # signal it would have been, and the gates that blocked it (VETO_KINDS,
+    # in the order _buy_veto_gates checks them). Bookkeeping for the monitor's
+    # per-cycle count of blocked BUYs; nothing trades on it.
+    vetoed_from: Optional[str] = None
+    veto_kinds: List[str] = field(default_factory=list)
 
     @property
     def is_buy(self) -> bool:
@@ -252,9 +262,12 @@ class SwingCompositeStrategy:
         # extension. Exits (SELL/STRONG_SELL) are never vetoed. Downgrade to
         # HOLD so the monitor takes no action; the veto reason is recorded for
         # the log even though HOLD signals aren't alerted.
+        vetoed_from, veto_kinds = None, []
         if sig in (Signal.BUY, Signal.STRONG_BUY):
             vetoed, veto_reason = self._buy_vetoed(df, len(df) - 1)
             if vetoed:
+                vetoed_from = sig.name
+                veto_kinds = [kind for kind, _ in self._buy_veto_gates(df, len(df) - 1)]
                 sig = Signal.HOLD
                 reasons = reasons + [veto_reason]
 
@@ -272,6 +285,8 @@ class SwingCompositeStrategy:
             reasons=reasons,
             timestamp=df.index[-1],
             atr=atr_val,
+            vetoed_from=vetoed_from,
+            veto_kinds=veto_kinds,
         )
 
     def _buy_vetoed(self, df: pd.DataFrame, i: int) -> Tuple[bool, str]:
@@ -294,33 +309,40 @@ class SwingCompositeStrategy:
 
         Returns (vetoed, reason).
         """
-        reasons = []
+        gates = self._buy_veto_gates(df, i)
+        if gates:
+            return True, "BUY blocked: " + ", ".join(text for _, text in gates)
+        return False, ""
+
+    def _buy_veto_gates(self, df: pd.DataFrame, i: int) -> List[Tuple[str, str]]:
+        """The gates that block a BUY on row i, as (kind, text) pairs in the
+        order they are checked; empty when nothing blocks it. The kinds are
+        VETO_KINDS. _buy_vetoed is this, joined into one reason."""
+        gates = []
 
         # Market-regime gate — suppress new longs when the broad market is
         # risk-off (US sold off overnight / VIX elevated / index below MA).
         # Computed once per cycle by evaluate_regime(); market-wide.
         if self.regime_risk_off:
-            reasons.append(self.regime_reason or "market risk-off")
+            gates.append(("regime", self.regime_reason or "market risk-off"))
 
         ml_floor = self.params.get("buy_veto_ml_proba_below", 0.45)
         if ml_floor and "ML_proba" in df.columns:
             proba = df["ML_proba"].iloc[i]
             if not pd.isna(proba) and proba < ml_floor:
-                reasons.append(f"ML bearish ({proba:.0%} < {ml_floor:.0%})")
+                gates.append(("ml", f"ML bearish ({proba:.0%} < {ml_floor:.0%})"))
 
         if self.params.get("buy_veto_overbought", True):
             rsi_val = df["RSI"].iloc[i]
             overbought = self.params.get("rsi_overbought", 70)
             if not pd.isna(rsi_val) and rsi_val > overbought:
-                reasons.append(f"RSI overbought ({rsi_val:.0f} > {overbought})")
+                gates.append(("rsi", f"RSI overbought ({rsi_val:.0f} > {overbought})"))
             close = df["Close"].iloc[i]
             bb_upper = df["BB_upper"].iloc[i]
             if not pd.isna(bb_upper) and close > bb_upper:
-                reasons.append("price above upper Bollinger Band")
+                gates.append(("bollinger", "price above upper Bollinger Band"))
 
-        if reasons:
-            return True, "BUY blocked: " + ", ".join(reasons)
-        return False, ""
+        return gates
 
     def _score_row(self, df: pd.DataFrame, i: int, ticker: str = "") -> Tuple[int, List[str]]:
         """Compute composite score for a single row.
