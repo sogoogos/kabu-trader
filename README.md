@@ -355,11 +355,17 @@ on which the gates blocked what did, the monitor prints one line per full
 cycle and writes the same counts to `signals.json` under `summary`:
 
 ```text
-Signals: 400 analysed, STRONG_BUY 1, BUY 12, SELL 30, STRONG_SELL 2, HOLD 355; BUY blocked 9 (regime 0, ML 4, RSI 5, Bollinger 2); regime risk-on
+Signals: 398 of 403 analysed, STRONG_BUY 1, BUY 12, SELL 30, STRONG_SELL 2, HOLD 353 (blocked BUYs 9: regime 0, ML 4, RSI 5, Bollinger 2); regime risk-on
 ```
 
-One BUY can be blocked by several gates, so the gates can add up to more than
-`BUY blocked`. The line ends in `risk-off`, `risk-on` or `filter off`.
+- `398 of 403 analysed`: a ticker whose data was not fetched, or that has
+  fewer than 30 bars, is skipped. A number well below the watchlist is a data
+  problem, not a quiet market.
+- `BUY` and `STRONG_BUY` are the signals left after the gates; the blocked
+  ones are counted under `HOLD`. One BUY can be blocked by several gates, so
+  the gates can add up to more than `blocked BUYs`.
+- The line ends in `risk-off`, `risk-on` or `filter off`. `risk-on` is also
+  what a filter that could not fetch its inputs reports: it fails open.
 
 ## Risk Management
 

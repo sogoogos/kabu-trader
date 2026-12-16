@@ -1159,20 +1159,24 @@ class Monitor:
             pass
 
     def _summarise_signals(self, counts: Counter) -> Optional[dict]:
-        """What a full cycle's signals came to: the tickers analysed, the
-        signals by kind, and the BUYs the veto turned into HOLD, by gate (one
-        BUY can be blocked by several gates, so the gates can add up to more
-        than the BUYs blocked). Printed as one line and written to
-        signals.json, so that a day without a BUY can be told apart: nothing
-        scored high enough, or the gates blocked what did. A blocked BUY is
-        otherwise a HOLD that leaves no trace. None if it cannot be built;
-        never raises."""
+        """What a full cycle's signals came to: the tickers analysed out of
+        the watchlist, the signals by kind, and the BUYs the veto turned into
+        HOLD, by gate (one BUY can be blocked by several gates, so the gates
+        can add up to more than the BUYs blocked). Printed as one line and
+        written to signals.json, so that a day without a BUY can be told
+        apart: nothing scored high enough, the gates blocked what did, or the
+        data did not come (a ticker that was not fetched, or has fewer than
+        30 bars, is skipped). A blocked BUY is otherwise a HOLD that leaves
+        no trace. None if it cannot be built; never raises."""
         try:
             params = getattr(self.strategy, "params", None) or {}
             enabled = bool(params.get("regime_filter_enabled", False))
             risk_off = bool(getattr(self.strategy, "regime_risk_off", False))
+            watchlist = len(self.watchlist)
             summary = {
+                "watchlist": watchlist,
                 "analysed": counts["analysed"],
+                "skipped": max(0, watchlist - counts["analysed"]),
                 "signals": {name: counts[name]
                             for name in ("STRONG_BUY", "BUY", "HOLD", "SELL", "STRONG_SELL")},
                 "buy_blocked": counts["blocked"],
@@ -1184,11 +1188,12 @@ class Monitor:
             kinds = summary["signals"]
             gates = summary["blocked_by"]
             regime = ("risk-off" if risk_off else "risk-on") if enabled else "filter off"
-            print(f"Signals: {summary['analysed']} analysed, STRONG_BUY {kinds['STRONG_BUY']}, "
-                  f"BUY {kinds['BUY']}, SELL {kinds['SELL']}, STRONG_SELL {kinds['STRONG_SELL']}, "
-                  f"HOLD {kinds['HOLD']}; BUY blocked {summary['buy_blocked']} "
-                  f"(regime {gates['regime']}, ML {gates['ml']}, RSI {gates['rsi']}, "
-                  f"Bollinger {gates['bollinger']}); regime {regime}")
+            print(f"Signals: {summary['analysed']} of {watchlist} analysed, "
+                  f"STRONG_BUY {kinds['STRONG_BUY']}, BUY {kinds['BUY']}, SELL {kinds['SELL']}, "
+                  f"STRONG_SELL {kinds['STRONG_SELL']}, HOLD {kinds['HOLD']} "
+                  f"(blocked BUYs {summary['buy_blocked']}: regime {gates['regime']}, "
+                  f"ML {gates['ml']}, RSI {gates['rsi']}, Bollinger {gates['bollinger']}); "
+                  f"regime {regime}")
             return summary
         except Exception as e:  # noqa: BLE001 - best effort
             print(f"Signal summary unavailable: {type(e).__name__}: {e}")

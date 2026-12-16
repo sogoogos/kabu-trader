@@ -229,7 +229,9 @@ MIX = [
 ]
 MIX_ALERTS = ["BUY"] * 2 + ["STRONG_BUY"] + ["SELL"] * 3 + ["STRONG_SELL"] * 5
 MIX_SUMMARY = {
+    "watchlist": 18,
     "analysed": 17,
+    "skipped": 1,
     "signals": {"STRONG_BUY": 1, "BUY": 2, "HOLD": 6, "SELL": 3, "STRONG_SELL": 5},
     "buy_blocked": 4,
     "strong_buy_blocked": 1,
@@ -237,8 +239,8 @@ MIX_SUMMARY = {
     "regime_filter_enabled": True,
     "regime_risk_off": True,
 }
-MIX_LINE = ("Signals: 17 analysed, STRONG_BUY 1, BUY 2, SELL 3, STRONG_SELL 5, HOLD 6; "
-            "BUY blocked 4 (regime 4, ML 3, RSI 2, Bollinger 1); regime risk-off")
+MIX_LINE = ("Signals: 17 of 18 analysed, STRONG_BUY 1, BUY 2, SELL 3, STRONG_SELL 5, HOLD 6 "
+            "(blocked BUYs 4: regime 4, ML 3, RSI 2, Bollinger 1); regime risk-off")
 
 
 class CycleCountTests(unittest.TestCase):
@@ -261,8 +263,8 @@ class CycleCountTests(unittest.TestCase):
             m = monitor(tmp, [every, every, signal(Signal.HOLD)])
             lines = run(m)
             self.assertEqual(lines, [
-                "Signals: 3 analysed, STRONG_BUY 0, BUY 0, SELL 0, STRONG_SELL 0, HOLD 3; "
-                "BUY blocked 2 (regime 2, ML 2, RSI 2, Bollinger 2); regime risk-off"])
+                "Signals: 3 of 4 analysed, STRONG_BUY 0, BUY 0, SELL 0, STRONG_SELL 0, HOLD 3 "
+                "(blocked BUYs 2: regime 2, ML 2, RSI 2, Bollinger 2); regime risk-off"])
             self.assertEqual(m.signal_summary["strong_buy_blocked"], 0)
 
     def test_regime_wording(self):
@@ -278,8 +280,29 @@ class CycleCountTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             m = monitor(tmp, [])
             self.assertEqual(run(m), [
-                "Signals: 0 analysed, STRONG_BUY 0, BUY 0, SELL 0, STRONG_SELL 0, HOLD 0; "
-                "BUY blocked 0 (regime 0, ML 0, RSI 0, Bollinger 0); regime risk-off"])
+                "Signals: 0 of 1 analysed, STRONG_BUY 0, BUY 0, SELL 0, STRONG_SELL 0, HOLD 0 "
+                "(blocked BUYs 0: regime 0, ML 0, RSI 0, Bollinger 0); regime risk-off"])
+            self.assertEqual((m.signal_summary["watchlist"], m.signal_summary["skipped"]), (1, 1))
+
+    def test_a_short_fetch_shows_as_skipped_tickers(self):
+        # The bulk fetch came back with 3 of 400 tickers (rate limiting has
+        # happened): the line must not look like a quiet market.
+        with tempfile.TemporaryDirectory() as tmp:
+            m = monitor(tmp, [signal(Signal.HOLD), signal(Signal.HOLD), signal(Signal.SELL)])
+            m.watchlist = [f"{1000 + i}.T" for i in range(400)]
+            m.fetcher.fetch_multiple.return_value = {
+                t: pd.DataFrame({"Close": [1.0] * 30}) for t in m.watchlist[:3]}
+            self.assertTrue(run(m)[0].startswith("Signals: 3 of 400 analysed, "))
+            self.assertEqual((m.signal_summary["watchlist"], m.signal_summary["analysed"],
+                              m.signal_summary["skipped"]), (400, 3, 397))
+
+    def test_skipped_is_never_negative(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            m = monitor(tmp, [signal(Signal.HOLD), signal(Signal.HOLD)])
+            m.watchlist = m.watchlist[:1]          # the fetch returned more than was asked for
+            run(m)
+            self.assertEqual((m.signal_summary["watchlist"], m.signal_summary["analysed"],
+                              m.signal_summary["skipped"]), (1, 2, 0))
 
     def test_each_cycle_starts_from_zero(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -312,7 +335,7 @@ class CountNeverCostsACycleTests(unittest.TestCase):
             m = monitor(tmp, [mock.MagicMock(), mock.MagicMock()])
             run(m)
             self.assertEqual(len(m.alerts), 2)
-            self.assertEqual(m.signal_summary["analysed"], 0)
+            self.assertEqual((m.signal_summary["analysed"], m.signal_summary["skipped"]), (0, 3))
 
     def test_summary_that_cannot_be_built_leaves_the_file_without_it(self):
         with tempfile.TemporaryDirectory() as tmp:
