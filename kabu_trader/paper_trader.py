@@ -230,6 +230,33 @@ _SELL_FAILURE_STREAK_GAP_MIN = 15
 _SAVE_ALERT_REPEAT_S = 3600
 
 
+# What became of a BUY signal that reached the ledger, as (code, label), in
+# the order the monitor prints them once per cycle. PaperTrader.buy_outcome
+# holds the code of the last BUY signal processed. Several of these paths
+# return without a log line (already held, no free slot, cooldown, cash), so
+# a BUY that was not bought used to leave no trace of why. "lunch_break" and
+# "no_price" are set by the monitor: those signals never reach the ledger.
+BUY_OUTCOMES = (
+    ("bought", "bought"),
+    ("order_working", "order working"),
+    ("unconfirmed", "no answer from the broker"),
+    ("refused", "refused by the broker"),
+    ("lunch_break", "lunch break"),
+    ("no_price", "no price"),
+    ("held", "already held"),
+    ("order_tracked", "order already tracked"),
+    ("no_slot", "no free slot"),
+    ("ledger_not_ready", "ledger not ready"),
+    ("cooldown", "re-entry cooldown"),
+    ("refused_today", "refused earlier today"),
+    ("position_cap", "over the position cap"),
+    ("cash", "not enough cash"),
+    ("cash_buffer", "not enough cash with the price buffer"),
+    ("not_sent", "not sent"),
+    ("other", "other"),
+)
+
+
 def _broker_status_ok(status: str) -> bool:
     """True when the broker considers the order live or filled.
 
@@ -405,6 +432,10 @@ class PaperTrader:
         self.daily_snapshots: List[dict] = []
         # ticker -> ISO timestamp of last exit (for re-entry cooldown).
         self.last_exit: Dict[str, str] = {}
+        # What became of the BUY signal process_signal handled last: a code
+        # of BUY_OUTCOMES, None for any other signal. For the log only; no
+        # decision reads it.
+        self.buy_outcome: Optional[str] = None
         # ticker -> live order the broker accepted but has not (fully) filled.
         # Only the filled part of an order is booked; the rest is polled on
         # later cycles (poll_pending_orders) and booked when it fills. While an
@@ -925,6 +956,7 @@ class PaperTrader:
             Dict describing action taken, or None
         """
         action = None
+        self.buy_outcome = None
 
         # BUY signals. A ticker whose BUY is already working gets nothing
         # more: going on to the slot check could rotate a loser out for a BUY
@@ -942,10 +974,18 @@ class PaperTrader:
                 )
                 if rotated:
                     action = rotated
+                elif self.buy_outcome is None:
+                    # Nothing to rotate out, or its SELL has not filled.
+                    self.buy_outcome = "no_slot"
+            else:
+                self.buy_outcome = "no_slot"
 
         # SELL signals
         elif signal in ("STRONG_SELL", "SELL") and ticker in self.positions:
             action = self._sell(ticker, price, "signal", timestamp)
+
+        elif signal in ("STRONG_BUY", "BUY"):
+            self.buy_outcome = "held" if ticker in self.positions else "order_tracked"
 
         self._save_soft()
         return action
@@ -997,6 +1037,8 @@ class PaperTrader:
         # Don't sell a position to make room for a candidate the position cap
         # will refuse to buy, or while _buy refuses everything (save_failing).
         if self._lot_over_cap(price) or self.save_failing:
+            self.buy_outcome = ("position_cap" if self._lot_over_cap(price)
+                                else "ledger_not_ready")
             return None
         now_dt = self._parse_timestamp(timestamp)
         worst = None
@@ -1381,6 +1423,7 @@ class PaperTrader:
         poll_pending_orders when it fills.
         """
         if self._held_back("BUY", ticker):
+            self.buy_outcome = "ledger_not_ready"
             return None
         if self.save_failing:
             # Try again first, so that buying resumes with the first signal
@@ -1391,11 +1434,13 @@ class PaperTrader:
                 print(f"BUY {ticker} not sent: the ledger cannot be saved "
                       f"({type(e).__name__}: {e}), and a position that is not "
                       f"on disk is lost on a restart")
+                self.buy_outcome = "ledger_not_ready"
                 return None
         if ticker in self.pending_orders:
             order = self.pending_orders[ticker]
             print(f"BUY {ticker} not sent: {order.get('side')} order "
                   f"{order.get('order_id')} still working at the broker")
+            self.buy_outcome = "order_tracked"
             return None
 
         if self.reentry_cooldown_days > 0:
@@ -1406,10 +1451,12 @@ class PaperTrader:
                 if last_dt and now_dt:
                     days_since = (now_dt - last_dt).total_seconds() / 86400
                     if days_since < self.reentry_cooldown_days:
+                        self.buy_outcome = "cooldown"
                         return None
 
         today = timestamp[:10]
         if self._buy_rejected_on.get(ticker) == today:
+            self.buy_outcome = "refused_today"
             return None
 
         position_value = min(
@@ -1425,6 +1472,7 @@ class PaperTrader:
                 print(f"BUY {ticker} skipped: one lot ({lot} @ {price:,.2f} = "
                       f"{price * lot:,.0f}) exceeds max_position_pct "
                       f"{self.max_position_pct:.0%} of capital ({cap:,.0f})")
+                self.buy_outcome = "position_cap"
                 return None
             # Whole lots that fit the cap; at least one (checked above). The
             # epsilon keeps a lot costing exactly the cap from rounding to 0.
@@ -1434,6 +1482,7 @@ class PaperTrader:
         commission = self._commission(cost)
 
         if cost + commission > self.cash:
+            self.buy_outcome = "cash"
             return None
 
         # Only submit live orders that survive the price buffer (see
@@ -1453,6 +1502,7 @@ class PaperTrader:
                     print(f"Live BUY {ticker}: skipped — {shares} shares @¥{price:,.2f} "
                           f"won't fit cash ¥{budget:,.2f} with "
                           f"{self.live_buy_price_buffer_pct:.0%} price buffer")
+                    self.buy_outcome = "cash_buffer"
                     return None
                 print(f"Live BUY {ticker}: downsized {shares} → {affordable} shares "
                       f"to fit cash ¥{budget:,.2f} with "
@@ -1466,6 +1516,7 @@ class PaperTrader:
         # consistent with the broker.
         if self.live_broker is not None:
             if self._order_blocked("BUY", ticker):
+                self.buy_outcome = "not_sent"
                 return None
             try:
                 order_result = self.live_broker.place_order(
@@ -1484,12 +1535,14 @@ class PaperTrader:
                     f"BUY {shares} {ticker}: the broker did not answer, so the "
                     f"order may or may not be there ({e}). {self._looking_note(ticker)}",
                     echo=False)
+                self.buy_outcome = "unconfirmed"
                 return None
             except Exception as e:
                 print(f"Live BUY rejected for {ticker}: {e} — not retrying today")
                 self._buy_rejected_on[ticker] = today
                 self._alert_order_failure(
                     "BUY", ticker, f"{e}\n(no further {ticker} BUY attempts today)")
+                self.buy_outcome = "refused"
                 return None
             meta = {"name": name, "score": score, "reasons": reasons, "atr": atr}
             if not _broker_status_ok(order_result.get("status", "")):
@@ -1504,12 +1557,18 @@ class PaperTrader:
                 self._alert_order_failure(
                     "BUY", ticker,
                     f"status={status}\n(no further {ticker} BUY attempts today)")
+                self.buy_outcome = "refused"
                 return None
-            return self._apply_live_order_result(
+            trade = self._apply_live_order_result(
                 "BUY", ticker, shares, price, order_result, timestamp, meta)
+            # No trade: the broker accepted the order and nothing has filled.
+            self.buy_outcome = "bought" if trade else "order_working"
+            return trade
 
-        return self._book_buy(ticker, name, price, shares, score, reasons, atr,
-                              timestamp, commission)
+        trade = self._book_buy(ticker, name, price, shares, score, reasons, atr,
+                               timestamp, commission)
+        self.buy_outcome = "bought"
+        return trade
 
     def _book_buy(self, ticker: str, name: str, price: float, shares: int,
                   score: int, reasons: List[str], atr: Optional[float],

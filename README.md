@@ -367,6 +367,44 @@ Signals: 398 of 403 analysed, STRONG_BUY 1, BUY 12, SELL 30, STRONG_SELL 2, HOLD
 - The line ends in `risk-off`, `risk-on` or `filter off`. `risk-on` is also
   what a filter that could not fetch its inputs reports: it fails open.
 
+### BUY signals that are not bought
+
+A BUY signal left after the gates is not an order yet: the ledger turns it
+down when the name is already held, no slot is free, one lot costs more than
+`max_position_pct` allows, or the order costs more than the cash. Most of
+these print nothing of their own, so the monitor adds one line per full cycle
+that had a BUY signal, saying what became of each:
+
+```text
+BUY signals: 3 (bought 1, over the position cap 1, not enough cash 1)
+```
+
+Only the outcomes that occurred are listed, and they add up to the number in
+front:
+
+| Outcome | Meaning |
+|---|---|
+| `bought` | A fill was booked. |
+| `order working` | The broker accepted the order; nothing has filled yet. |
+| `no answer from the broker` | The order may or may not be there; it is tracked and looked for. |
+| `refused by the broker` | Rejected; no further BUY for the name that day. |
+| `lunch break` | Deferred to the afternoon session. |
+| `no price` | No current price for the name in this cycle. |
+| `already held` | The name is an open position. |
+| `order already tracked` | An order for the name is still working. |
+| `no free slot` | `max_positions` is reached and nothing was rotated out. |
+| `ledger not ready` | The ledger is on hold or cannot be saved. |
+| `re-entry cooldown` | Sold less than `reentry_cooldown_days` ago. |
+| `refused earlier today` | The broker rejected a BUY for the name today. |
+| `over the position cap` | One lot costs more than `max_position_pct` of the capital. |
+| `not enough cash` | The order costs more than the ledger's cash. |
+| `not enough cash with the price buffer` | Live only: one lot does not fit the funds once `live_buy_price_buffer_pct` is added. |
+| `not sent` | Market closed, or the broker is read-only. |
+
+Where a 100-share lot is large against the capital, `over the position cap`
+and `not enough cash` can rule out most of a watchlist: a day of BUY signals
+and no order is then a matter of sizing, not of signals.
+
 ## Risk Management
 
 | Parameter | Default | Description |
