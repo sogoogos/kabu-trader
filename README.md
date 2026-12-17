@@ -387,19 +387,20 @@ front:
 | `bought` | A fill was booked. |
 | `order working` | The broker accepted the order; nothing has filled yet. |
 | `no answer from the broker` | The order may or may not be there; it is tracked and looked for. |
-| `refused by the broker` | Rejected; no further BUY for the name that day. |
+| `refused by the broker` | Rejected, or the order could not be placed; no further BUY for the name that day. A fill reported with the refusal is still booked. |
 | `lunch break` | Deferred to the afternoon session. |
 | `no price` | No current price for the name in this cycle. |
 | `already held` | The name is an open position. |
 | `order already tracked` | An order for the name is still working. |
-| `no free slot` | `max_positions` is reached and nothing was rotated out. |
-| `ledger not ready` | The ledger is on hold or cannot be saved. |
+| `no free slot` | `max_positions` is reached and no slot was freed in this cycle (a rotation whose SELL has not filled yet counts here). |
+| `ledger not ready` | The ledger is on hold or cannot be saved. With every slot taken the signal counts under `no free slot`, which is checked first. |
 | `re-entry cooldown` | Sold less than `reentry_cooldown_days` ago. |
 | `refused earlier today` | The broker rejected a BUY for the name today. |
 | `over the position cap` | One lot costs more than `max_position_pct` of the capital. |
 | `not enough cash` | The order costs more than the ledger's cash. |
 | `not enough cash with the price buffer` | Live only: one lot does not fit the funds once `live_buy_price_buffer_pct` is added. |
-| `not sent` | Market closed, or the broker is read-only. |
+| `not sent` | The market closed or the lunch break began before the order went out, or the broker is read-only. |
+| `other` | An outcome this version of the monitor does not know. It should not occur. |
 
 Where a 100-share lot is large against the capital, `over the position cap`
 and `not enough cash` can rule out most of a watchlist: a day of BUY signals

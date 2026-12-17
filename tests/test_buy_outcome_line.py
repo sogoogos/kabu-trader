@@ -56,9 +56,10 @@ class Broker:
 
     readonly = False
 
-    def __init__(self, place=None, funds=10_000_000):
+    def __init__(self, place=None, funds=10_000_000, positions=None):
         self.place = dict(FILLED) if place is None else place
         self.funds = funds
+        self.positions = dict(positions or {})
         self.placed = []
 
     def place_order(self, **kw):
@@ -68,7 +69,10 @@ class Broker:
         return dict(self.place)
 
     def get_positions(self, fresh=False):
-        return []
+        return [{"ticker": t, "shares": s} for t, s in self.positions.items()]
+
+    def get_position_shares(self, ticker, fresh=True):
+        return self.positions.get(ticker, 0)
 
     def get_orders(self):
         return []
@@ -158,6 +162,17 @@ class PaperOutcomeTests(_Case):
         self.assertEqual(list(t.positions), ["6758.T"])
         self.assertEqual(t.buy_outcome, "bought")
 
+    def test_rotation_whose_buy_is_refused_keeps_the_code_of_the_refusal(self):
+        # The loser is sold first; the newcomer's lot then costs more than the
+        # cash. The outcome is the one _buy gave, not "no free slot".
+        t = self.trader(max_positions=1, rotation_enabled=True)
+        t.positions["7203.T"] = held("7203.T")
+        t.cash = 0.0
+        self.assertIsNone(self.signal(t, kind="STRONG_BUY", score=8,
+                                      prices={"6758.T": 1000.0, "7203.T": 900.0}))
+        self.assertEqual(t.buy_outcome, "cash")
+        self.assertEqual(t.positions, {})
+
     def test_rotation_refused_for_the_position_cap_keeps_the_loser(self):
         t = self.trader(max_positions=1, rotation_enabled=True, max_position_pct=0.25)
         t.positions["7203.T"] = held("7203.T")
@@ -235,6 +250,28 @@ class LiveOutcomeTests(_Case):
         # The next signal for it finds the order tracked.
         self.not_bought(t, "order_tracked")
         self.assertEqual(len(b.placed), 1)
+
+    def test_partly_filled_is_bought(self):
+        b = Broker(place={"order_id": "5", "status": "Submitted", "filled_shares": 100,
+                          "avg_fill_price": 1000.0})
+        t = self.trader(b, position_size_pct=0.2)
+        trade = self.signal(t)
+        self.assertEqual((trade["action"], trade["shares"]), ("BUY", 100))
+        self.assertEqual(b.placed[0]["shares"], 200)
+        self.assertEqual(t.buy_outcome, "bought")
+        self.assertIn("6758.T", t.pending_orders)
+
+    def test_rotation_whose_sell_has_not_filled_is_no_free_slot(self):
+        b = Broker(place=WORKING, positions={"7203.T": 100})
+        t = self.trader(b, max_positions=1, rotation_enabled=True)
+        t.positions["7203.T"] = held("7203.T")
+        self.assertIsNone(self.signal(t, kind="STRONG_BUY", score=8,
+                                      prices={"6758.T": 1000.0, "7203.T": 900.0}))
+        self.assertEqual(t.buy_outcome, "no_slot")
+        # The SELL went out and is working; no BUY was sent.
+        self.assertEqual([o["side"] for o in b.placed], ["SELL"])
+        self.assertEqual(list(t.positions), ["7203.T"])
+        self.assertEqual(list(t.pending_orders), ["7203.T"])
 
     def test_no_answer_from_the_broker(self):
         b = Broker(place=OrderOutcomeUnknown("TimeoutError: no reply", coid="kt-1-100"))
