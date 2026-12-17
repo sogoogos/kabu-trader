@@ -28,7 +28,7 @@ from .email_notifier import EmailNotifier
 from .llm_sentiment import LLMSentimentAnalyzer
 from .earnings_tracker import EarningsTracker
 from .corporate_actions import CorporateActionsTracker
-from .paper_trader import PaperTrader
+from .paper_trader import BUY_OUTCOMES, PaperTrader
 from .market_calendar import calendar_available, holiday_name, is_trading_day
 from .brokers import is_webapi
 
@@ -58,6 +58,35 @@ def _span(seconds: float) -> str:
 # the fill poll times out and the BUY is booked at the stale signal price.
 # Override with monitor.lunch_break = ["HH:MM", "HH:MM"], or null to disable.
 _DEFAULT_LUNCH_BREAK = {"JP": ("11:30", "12:30")}
+
+
+def _count_buy_outcome(outcomes: Counter, trader, action) -> None:
+    """Add what became of one BUY signal the ledger was given to the cycle's
+    count. Never raises: the count is for the log and must not cost the
+    signals that come after it (a SELL among them)."""
+    try:
+        code = getattr(trader, "buy_outcome", None)
+        if not isinstance(code, str) or code not in dict(BUY_OUTCOMES):
+            bought = isinstance(action, dict) and action.get("action") == "BUY"
+            code = "bought" if bought else "other"
+        outcomes[code] += 1
+    except Exception:  # noqa: BLE001 - best effort
+        pass
+
+
+def _buy_outcome_line(outcomes: Counter) -> Optional[str]:
+    """The cycle's BUY signals in one line: how many were left after the
+    gates and what became of each, e.g. "BUY signals: 2 (over the position
+    cap 1, not enough cash 1)". None when the cycle had no BUY signal or the
+    line cannot be built; never raises."""
+    try:
+        total = sum(outcomes.values())
+        if total <= 0:
+            return None
+        parts = [f"{label} {outcomes[code]}" for code, label in BUY_OUTCOMES if outcomes[code]]
+        return f"BUY signals: {total} ({', '.join(parts)})"
+    except Exception:  # noqa: BLE001 - best effort
+        return None
 
 
 class Monitor:
@@ -1446,12 +1475,19 @@ class Monitor:
         lunch = self._is_lunch_break()
         if lunch and any(a["signal"] in ("STRONG_BUY", "BUY") for a in self.alerts):
             self.console.print("[dim]Lunch break — new BUYs deferred to the afternoon session[/dim]")
+        # What became of each BUY signal, for one line after the loop: most
+        # of the ways a BUY is not bought print nothing of their own.
+        buy_outcomes: Counter = Counter()
         for alert in self.alerts:
             ticker = alert["ticker"]
-            if lunch and alert["signal"] in ("STRONG_BUY", "BUY"):
+            is_buy = alert["signal"] in ("STRONG_BUY", "BUY")
+            if lunch and is_buy:
+                buy_outcomes["lunch_break"] += 1
                 continue
             price = price_dict.get(ticker, 0)
             if price <= 0:
+                if is_buy:
+                    buy_outcomes["no_price"] += 1
                 continue
 
             name = self.names.get(ticker, ticker)
@@ -1461,6 +1497,8 @@ class Monitor:
                 timestamp=now_str, current_prices=price_dict,
                 atr=alert.get("atr"),
             )
+            if is_buy:
+                _count_buy_outcome(buy_outcomes, self.paper_trader, action)
 
             if action:
                 # Per-trade LINE notifications can be muted to conserve LINE
@@ -1498,6 +1536,13 @@ class Monitor:
                              f"💰 @ {sym}{price:,.2f}\n"
                              f"📊 P&L: {sym}{pnl:+,.2f} ({action['pnl_pct']:+.1f}%)"),
                         )
+
+        try:
+            line = _buy_outcome_line(buy_outcomes)
+            if line:
+                print(line)
+        except Exception:  # noqa: BLE001 - the line must not cost the snapshot
+            pass
 
         # Daily snapshot
         self.paper_trader.take_daily_snapshot(price_dict, now_str)
