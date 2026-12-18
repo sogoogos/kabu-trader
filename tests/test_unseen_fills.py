@@ -486,20 +486,43 @@ class ReplacementUnderAReusedIdTests(_Case):
         self.assertIn("[kabu-trader] Live SELL blocked, not held at broker: 7203.T",
                       self.subjects())
 
-    def test_a_replacement_the_broker_refused_as_a_twin_is_looked_for_by_that_id(self):
-        # The one case in which the rows under the shared id are known to
-        # be the first order's: there is no second order. Nothing of the
-        # first was booked, so its fill is booked now, and the ledger ends
-        # with what the broker holds.
+    def test_a_replacement_the_broker_refused_as_a_twin_is_not_told_by_it_either(self):
+        # "Refused as a twin" says that an order under the id is there. It
+        # may be the first one with its rest still working: its fill,
+        # booked for the replacement, would end the tracking, and the next
+        # stop would sell beside that rest.
         b, t = self.replaced(OrderOutcomeUnknown("known id", coid=COID, exists=True))
         order = t.pending_orders["7203.T"]
         self.assertEqual((order["order_id"], order["shares"], order["coid_shared"]),
                          ("", 100, True))
         b.executions = [fill(100, 890.0, order_id="5")]
-        trades = t.poll_pending_orders(at(3))
-        self.assertEqual([(x["action"], x["shares"], x["price"]) for x in trades],
-                         [("SELL", 100, 890.0)])
-        self.assertEqual((t.positions["7203.T"].shares, t.pending_orders), (100, {}))
+        for minute in (3, 4, 5, 30):
+            self.assertEqual(self.tick(t, minute), [])
+        self.assertEqual(t.positions["7203.T"].shares, 200)
+        self.assertIn("7203.T", t.pending_orders)            # kept, as before #74
+        self.assertEqual(len(b.placed), 2)
+
+    def test_two_replacements_under_one_id_do_not_end_in_a_fourth_order(self):
+        # The chain from the review. A: lost, sold 100, its rest ended. B
+        # under the same id: arrives and works, no answer, and the list
+        # does not show it. B counts as not placed. C under the same id is
+        # refused as a twin of B. The first order's fill shows only now.
+        b = Broker(place=[OrderOutcomeUnknown("TimeoutError", coid=COID),
+                          OrderOutcomeUnknown("TimeoutError", coid=COID),
+                          OrderOutcomeUnknown("known id", coid=COID, exists=True)])
+        t = self.trader(b, shares=200)
+        self.stop(t, 0)
+        b.positions = {"7203.T": 100}
+        for minute in (1, 2, 3, 4):                          # A given up, B sent, B given up, C sent
+            self.tick(t, minute)
+        self.assertEqual([(o["shares"], o.get("coid")) for o in b.placed],
+                         [(200, None), (100, COID), (100, COID)])
+        self.assertIs(t.pending_orders["7203.T"].get("exists"), True)
+        b.executions = [fill(100, 890.0, order_id="5")]
+        for minute in (5, 6, 7, 30):
+            self.assertEqual(self.tick(t, minute), [])
+        self.assertEqual(len(b.placed), 3)                   # no SELL beside B
+        self.assertIn("7203.T", t.pending_orders)
 
     def test_an_ordinary_order_is_not_marked(self):
         b, t = self.working_sell()

@@ -2493,9 +2493,10 @@ class PaperTrader:
 
         Rows are matched by the client order id alone, which is unique to
         the order, with one exception: the SELL sent again under it. That
-        one is looked for here only if the broker refused it as a twin
-        (see below). Fills are booked cumulatively and never past the
-        order's size; a row given twice counts once.
+        one is not looked for here at all (see _executed): it stays an
+        order without an answer, or one the broker said exists, as before
+        there was this look. Fills are booked cumulatively and never past
+        the order's size; a row given twice counts once.
 
         A part-filled order is not followed by the order id its executions
         give. It is not in this session's order list, and for such an order
@@ -2505,14 +2506,7 @@ class PaperTrader:
         and no second order is sent for it (_resolve_unconfirmed).
         """
         side = order["side"]
-        # A replacement sent under the client order id of the order it
-        # replaces (coid_shared) shares that id with it. Whose the rows
-        # under it are is known in one case only: the broker refused the
-        # replacement as a twin (`exists`), so there is no second order
-        # and the rows are the first one's, of which nothing was booked.
-        # Otherwise the replacement may be working, and the first order's
-        # rows would end it as filled.
-        state, rows = self._executed(ticker, order, shared_ok=bool(order.get("exists")))
+        state, rows = self._executed(ticker, order)
         if state != "rows":
             return "part" if state == "none" and order["filled"] else state
         total = sum(shares for shares, _, _ in rows)
@@ -2557,7 +2551,7 @@ class PaperTrader:
                          found, echo=False)
         return "done" if full else "part"
 
-    def _executed(self, ticker: str, order: dict, shared_ok: bool = True):
+    def _executed(self, ticker: str, order: dict):
         """The rows of the broker's executions that belong to `order`, each
         as (shares, price, order id). Returns (state, rows):
 
@@ -2576,15 +2570,19 @@ class PaperTrader:
         Rows of the other side are not taken, and a row given twice counts
         once.
 
-        `shared_ok=False`: an order sent under the client order id of
-        another (`coid_shared`, the SELL sent again after one that counted
-        as not placed) is told by its order id only. The first order's rows
-        stand under the same client order id, and taken for this one they
-        would end it as filled while it is still working. An order of that
-        kind without an order id is then not told at all.
+        An order sent under the client order id of another (`coid_shared`:
+        the SELL sent again after one that counted as not placed) is told
+        by its order id only, and not at all while it has none. The rows
+        under the shared id may be the first order's, the replacement's,
+        or those of a replacement before it, and a count of them that
+        reaches this order's size says nothing about what is still working
+        under that id: taken for this order they ended it as filled, and
+        the next stop put a second SELL beside one that was working. That
+        holds also when the broker has refused this order as a twin: the
+        order it is a twin of may be the working one.
         """
         coid = order.get("coid") or ""
-        if order.get("coid_shared") and not shared_ok:
+        if order.get("coid_shared"):
             coid = ""
         oid = str(order.get("order_id") or "")
         read = getattr(self.live_broker, "get_executions", None)
@@ -2645,7 +2643,7 @@ class PaperTrader:
         An order sent under the client order id of another one is told by
         its order id alone (see _executed).
         """
-        state, rows = self._executed(ticker, order, shared_ok=False)
+        state, rows = self._executed(ticker, order)
         if state != "rows":
             return None
         total = sum(shares for shares, _, _ in rows)
