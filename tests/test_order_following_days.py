@@ -78,6 +78,10 @@ class Sim:
         self.p_not_arrived = rng.choice([0.0, 0.2])
         self.p_list_fails = rng.choice([0.0, 0.0, 0.15])
         self.p_status_fails = rng.choice([0.0, 0.0, 0.15])
+        # The executions as given: with or without their ids, each row once
+        # or twice. (The live rows carry both ids, once: 2026-12-18.)
+        self.rows_have_ids = rng.random() < 0.6
+        self.rows_repeat = rng.random() < 0.25
         if behaved:
             # Every read answers, and an order of an earlier session can
             # still be followed by its id (which IBKR does not do for an
@@ -98,7 +102,7 @@ class Sim:
         self.pos[o["ticker"]] = self.pos.get(o["ticker"], 0) + sign * shares
         self.execs.append({"execution_id": "e%d" % (len(self.execs) + 1), "order_id": o["id"],
                            "coid": o["coid"], "side": o["side"], "shares": shares, "price": price,
-                           "time": "t"})
+                           "time": "t%d" % (len(self.execs) + 1)})
         if o["filled"] >= o["shares"]:
             o["status"] = "Filled"
 
@@ -198,11 +202,18 @@ class Sim:
         return {"AvailableFunds": 10_000_000}
 
     def get_executions(self, *a, **k):
-        return [dict(r) for r in self.execs] if self.mode == "shown" else []
+        if self.mode != "shown":
+            return []
+        rows = [dict(r) for r in self.execs]
+        if not self.rows_have_ids:
+            for r in rows:
+                r["execution_id"] = r["order_id"] = ""
+        return rows + [dict(r) for r in rows] if self.rows_repeat else rows
 
 
 def run_day(i, mode, behaved=False):
-    """One seeded day. Returns (everything the ledger did, facts about the end)."""
+    """One seeded day, sometimes two. Returns (everything the ledger did,
+    facts about the end)."""
     rng = random.Random(SEED * 1000 + i)
     out, record = io.StringIO(), []
     with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(out):
@@ -215,28 +226,33 @@ def run_day(i, mode, behaved=False):
             t.positions[ticker] = Position(ticker, ticker, 1000.0, shares,
                                            "2026-12-15 10:00:00", 5, [])
             t.cash -= 1000.0 * shares
-        steps = rng.choice([6, 12, 20])
-        for step in range(steps + 10):
-            closing = step >= steps
-            if step == steps:
-                sim.settle()                     # the close: what is still open ends
-            ts = (DAY + timedelta(minutes=step)).strftime(FMT)
-            if not closing:
-                sim.advance()
-                if rng.random() < 0.3:
-                    sim.restart()
-            record.append(["poll", [str(x) for x in t.poll_pending_orders(ts)]])
-            prices = {x: rng.choice([900.0, 1000.0, 1000.0, 1020.0]) for x in TICKERS}
-            if step >= steps + 3:
-                continue                         # nothing new is sent at the very end
-            record.append(["exits", [str(x) for x in
-                                     t.check_stop_loss_take_profit(prices, ts)]])
-            if not closing and rng.random() < 0.5:
-                ticker = rng.choice(TICKERS)
-                kind = rng.choice(["BUY", "BUY", "STRONG_BUY", "SELL"])
-                action = t.process_signal(ticker, ticker, kind, 5, prices[ticker], ["r"], ts,
-                                          current_prices=prices)
-                record.append(["signal", kind, ticker, str(action)])
+        days = 2 if rng.random() < 0.3 else 1
+        for day in range(days):
+            start = DAY + timedelta(days=day)
+            if day:
+                sim.restart()                    # the next morning: a new session
+            steps = rng.choice([6, 12, 20])
+            for step in range(steps + 10):
+                closing = step >= steps
+                if step == steps:
+                    sim.settle()                 # the close: what is still open ends
+                ts = (start + timedelta(minutes=step)).strftime(FMT)
+                if not closing:
+                    sim.advance()
+                    if rng.random() < 0.3:
+                        sim.restart()
+                record.append(["poll", [str(x) for x in t.poll_pending_orders(ts)]])
+                prices = {x: rng.choice([900.0, 1000.0, 1000.0, 1020.0]) for x in TICKERS}
+                if step >= steps + 3:
+                    continue                     # nothing new is sent at the very end
+                record.append(["exits", [str(x) for x in
+                                         t.check_stop_loss_take_profit(prices, ts)]])
+                if not closing and rng.random() < 0.5:
+                    ticker = rng.choice(TICKERS)
+                    kind = rng.choice(["BUY", "BUY", "STRONG_BUY", "SELL"])
+                    action = t.process_signal(ticker, ticker, kind, 5, prices[ticker], ["r"],
+                                              ts, current_prices=prices)
+                    record.append(["signal", kind, ticker, str(action)])
         subjects = [str(c[0][0]) for c in notify.call_args_list]
         record += [["placed", sim.placed], ["alerts", subjects],
                    ["end", t.cash, sorted((k, p.shares) for k, p in t.positions.items()),
@@ -255,6 +271,11 @@ def run_day(i, mode, behaved=False):
         "twins": sim.twins, "oversold": sim.oversold,
         "lost": sum("not confirmed" in s for s in subjects),
         "found": sum("found among the executions" in s for s in subjects),
+        "by hand": sum("not held at broker" in s for s in subjects),
+        "kind": {"status of an ended order readable later": sim.status_any_session,
+                 "reads fail": bool(sim.p_list_fails or sim.p_status_fails),
+                 "rows have ids": sim.rows_have_ids, "rows repeat": sim.rows_repeat,
+                 "days": days},
     }
 
 
@@ -300,10 +321,19 @@ class SimulatedDaysTests(unittest.TestCase):
 
     def test_executions_that_show_nothing_change_nothing(self):
         # An adapter without the call and one that answers with no rows:
-        # the same orders, trades, alerts, ledger and printed lines.
+        # the same orders, trades, alert subjects, ledger and printed lines,
+        # but for one sentence in the alert that gives an order up.
+        said = "The executions do not show it either"
+
+        def without_the_sentence(record):
+            return [[x[0], x[1].replace(f" {said}.", "").replace(f". {said}", "")]
+                    if x[0] == "printed" else x for x in record]
+
         with_call = [r for r, _ in self.days("empty")]
         without = [r for r, _ in self.days("absent")]
-        self.assertEqual(with_call, without)
+        self.assertNotEqual(with_call, without)              # the sentence is there
+        self.assertEqual([without_the_sentence(r) for r in with_call], without)
+        self.assertNotIn(said, str(without))
 
     def test_the_days_repeat(self):
         with mock.patch.object(ledger_module.time, "sleep"):

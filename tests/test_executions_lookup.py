@@ -244,12 +244,59 @@ class LostSellInTheExecutionsTests(_Case):
         self.assertEqual(self.subjects()[-1],
                          "[kabu-trader] Live SELL order found at the broker: 7203.T")
 
-    def test_a_list_that_cannot_be_read_is_still_no_look_at_all(self):
+    def test_while_the_list_cannot_be_read_the_executions_still_show_it(self):
         b, t = self.lost_sell(executions=[fill()])
         b.orders = RuntimeError("503")
-        self.assertEqual(self.tick(t, 1), [])
-        self.assertEqual(b.execution_reads, [])
-        self.assertEqual(t.pending_orders["7203.T"].get("absent_checks"), 0)
+        b.positions = {}
+        trades = self.tick(t, 1)
+        self.assertEqual([(x["action"], x["price"]) for x in trades], [("SELL", 890.0)])
+        self.assertEqual((t.positions, t.pending_orders), ({}, {}))
+        self.assertEqual(len(b.placed), 1)
+
+    def test_a_list_that_cannot_be_read_is_still_no_look_at_all(self):
+        # Nothing is counted, whatever the executions say or fail to say.
+        for executions in ([], [fill(coid="kt-1-99")], RuntimeError("503")):
+            with self.subTest(executions=executions):
+                b, t = self.lost_sell(executions=executions)
+                b.orders = RuntimeError("503")
+                for minute in (1, 2, 3, 20):
+                    self.assertEqual(self.tick(t, minute), [])
+                order = t.pending_orders["7203.T"]
+                self.assertEqual(order.get("absent_checks"), 0)
+                self.assertNotIn("looked_at", order)
+                self.assertEqual(len(b.placed), 1)
+                self.assertEqual(self.subjects()[-1],
+                                 "[kabu-trader] Live SELL order cannot be looked for: 7203.T")
+
+    def test_while_the_list_cannot_be_read_the_executions_are_read_every_30_s(self):
+        b, t = self.lost_sell()                              # sent at 10:00:00
+        b.orders = RuntimeError("503")
+
+        def look(second):
+            t.poll_pending_orders(f"2026-12-10 10:{second // 60:02d}:{second % 60:02d}")
+            return len(b.execution_reads)
+
+        self.assertEqual(look(2), 1)                         # at once: nothing is counted
+        self.assertEqual(look(5), 1)                         # a full cycle polls twice
+        self.assertEqual(look(31), 1)
+        self.assertEqual(look(32), 2)
+        self.assertEqual(look(61), 2)
+        self.assertEqual(look(62), 3)
+        self.assertNotIn("executions_at", t.pending_orders["7203.T"])    # not in the ledger file
+
+    def test_a_part_found_while_the_list_cannot_be_read_is_booked(self):
+        b = Broker(place=lost(), executions=[fill(100, 890.0)])
+        t = self.trader(b, shares=300)
+        self.stop(t, 0)
+        b.orders = RuntimeError("503")
+        trades = t.poll_pending_orders(at(1))
+        self.assertEqual([(x["action"], x["shares"]) for x in trades], [("SELL", 100)])
+        order = t.pending_orders["7203.T"]
+        self.assertEqual((order["filled"], order.get("absent_checks")), (100, 0))
+        # The order is still not found: the alert about the list comes all the same.
+        t.poll_pending_orders(at(20))
+        self.assertEqual(self.subjects()[-1],
+                         "[kabu-trader] Live SELL order cannot be looked for: 7203.T")
 
     def test_not_in_the_executions_either_it_is_sent_again_as_before(self):
         b, t = self.lost_sell()
@@ -264,6 +311,9 @@ class LostSellInTheExecutionsTests(_Case):
             "[kabu-trader] Live SELL not confirmed: 7203.T",
             "[kabu-trader] Live SELL was not placed, sending again: 7203.T"])
         self.assertNotIn(FOUND, self.subjects())
+        # The alert says what the verdict rests on.
+        self.assertIn("and under the same client order id. The executions do not show it "
+                      "either\n", self.alerts()[1][1])
 
     def test_a_fill_that_shows_at_the_second_look_stops_the_second_order(self):
         b, t = self.lost_sell()
@@ -285,6 +335,8 @@ class LostSellInTheExecutionsTests(_Case):
         self.assertEqual(len(b.placed), 2)                   # dropped and sent again
         self.assertEqual(self.subjects()[1],
                          "[kabu-trader] Live SELL was not placed, sending again: 7203.T")
+        self.assertIn("and under the same client order id. The executions could not be read, "
+                      "so this rests on the order list alone\n", self.alerts()[1][1])
 
     def test_a_reply_that_is_no_list_of_rows_changes_nothing(self):
         for junk in (None, {}, "", 7, ["x", 3, None], [{"coid": COID}],
@@ -304,6 +356,7 @@ class LostSellInTheExecutionsTests(_Case):
         self.assertEqual([x["action"] for x in self.tick(t, 2)], ["SELL"])
         self.assertEqual(len(b.placed), 2)
         self.assertNotIn("executions", self.out.getvalue())
+        self.assertIn("and under the same client order id\n", self.alerts()[1][1])  # as it was
 
     def test_without_a_client_order_id_the_executions_are_not_read(self):
         b = Broker(place=[lost(coid=""), FILLED], executions=[fill(coid="")])
@@ -355,9 +408,31 @@ class LostSellInTheExecutionsTests(_Case):
         b.positions = {}
         trades = self.tick(t, 1)
         self.assertEqual([(x["shares"], x["price"]) for x in trades], [(100, 890.0)])
-        self.assertIn("the executions show 200 shares under its client order id, the order "
-                      "was for 100; booking 100", self.out.getvalue())
         self.assertEqual((t.positions, t.pending_orders), ({}, {}))
+        # Two orders under one id, or rows given twice: a person has to look.
+        subject, body = self.alerts()[1]
+        self.assertEqual(subject, "[kabu-trader] Live SELL executions exceed the order: 7203.T")
+        self.assertIn("show 200 share(s) under the client order id of the SELL for 7203.T "
+                      "whose reply was lost; the order was for 100. Booking 100. Compare the "
+                      "position at the broker with the ledger.", body)
+        self.assertEqual(self.subjects()[2], FOUND)
+
+    def test_a_row_given_twice_without_an_execution_id_counts_once(self):
+        # The live row carries an execution id (2026-12-18). Should one not:
+        # rows that say the same are one row, rows that differ are two.
+        same = fill(100, 890.0, eid="")
+        b = Broker(place=lost(), executions=[same, dict(same)])
+        t = self.trader(b, shares=300)
+        self.stop(t, 0)
+        trades = t.poll_pending_orders(at(1))
+        self.assertEqual([x["shares"] for x in trades], [100])
+        other = dict(fill(100, 890.0, eid=""), time="20261210-01:00:31")
+        b.executions.append(other)
+        trades = t.poll_pending_orders(at(2))
+        self.assertEqual([x["shares"] for x in trades], [100])
+        self.assertEqual(t.pending_orders["7203.T"]["filled"], 200)
+        self.assertNotIn("[kabu-trader] Live SELL executions exceed the order: 7203.T",
+                         self.subjects())
 
     def test_a_row_without_shares_does_not_spoil_the_others(self):
         b, t = self.lost_sell(executions=[fill(100, 890.0, eid="a"), fill(0, 0, eid="b"),
@@ -372,7 +447,18 @@ class LostSellInTheExecutionsTests(_Case):
         b.positions = {}
         trades = self.tick(t, 1)
         self.assertEqual([(x["shares"], x["price"]) for x in trades], [(100, 900.0)])
-        self.assertIn("Booked at the signal price: the executions gave none.",
+        self.assertIn("Booked at the signal price where the executions gave no price.",
+                      self.alerts()[-1][1])
+
+    def test_only_the_rows_without_a_price_go_by_the_signal_price(self):
+        b = Broker(place=lost(), executions=[fill(100, 890.0, eid="a"), fill(200, 0, eid="b")])
+        t = self.trader(b, shares=300)
+        self.stop(t, 0)                                      # signal price 900
+        b.positions = {}
+        trades = self.tick(t, 1)
+        self.assertEqual([x["shares"] for x in trades], [300])
+        self.assertAlmostEqual(trades[0]["price"], (100 * 890.0 + 200 * 900.0) / 300)
+        self.assertIn("Booked at the signal price where the executions gave no price.",
                       self.alerts()[-1][1])
 
     def test_a_sell_the_broker_said_exists_is_booked_once_it_has_filled(self):
@@ -651,15 +737,25 @@ class LostBuyInTheExecutionsTests(_Case):
                          [("BUY", 100, 1010.0)])
         self.assertEqual((t.positions["6758.T"].shares, t.pending_orders), (200, {}))
 
-    def test_the_alert_for_a_buy_without_a_fill_keeps_its_wording(self):
-        b, t = self.lost_buy()
-        t.poll_pending_orders(at(1))
-        t.poll_pending_orders(at(2))
-        self.assertIn("The BUY for 6758.T whose reply was lost is not in the broker's order "
-                      "list after 2 look(s). It probably was not placed. It stays tracked "
-                      "until the end of the trading day, so that a fill that shows up after "
-                      "all is booked; no other 6758.T order is sent meanwhile.",
-                      self.alerts()[-1][1])
+    def test_the_alert_for_a_buy_without_a_fill_says_what_it_rests_on(self):
+        tail = (" It probably was not placed. It stays tracked until the end of the trading "
+                "day, so that a fill that shows up after all is booked; no other 6758.T order "
+                "is sent meanwhile.")
+        head = ("The BUY for 6758.T whose reply was lost is not in the broker's order list "
+                "after 2 look(s).")
+        for broker, between in (
+                (Broker(positions={}, place=lost("kt-2-200")),
+                 " The executions do not show it either."),
+                (Broker(positions={}, place=lost("kt-2-200"), executions=RuntimeError("503")),
+                 " The executions could not be read, so this rests on the order list alone."),
+                (ListOnlyBroker(positions={}, place=lost("kt-2-200")), "")):     # as it was
+            with self.subTest(between=between):
+                t = self.trader(broker, held=False)
+                self.buy(t, 0)
+                t.poll_pending_orders(at(1))
+                t.poll_pending_orders(at(2))
+                first_line = self.alerts()[-1][1].split("\n")[0]
+                self.assertTrue(first_line.endswith(head + between + tail), first_line)
 
 
 class MonitorAnnouncesTests(_Case):
@@ -713,7 +809,10 @@ def seen_row(**values):
 class AdapterExecutionsTests(unittest.TestCase):
     def setUp(self):
         self.fake_ibind = mock.MagicMock()
-        self.sleep = mock.patch.object(ibkr_webapi.time, "sleep").start()
+        self.now = 1000.0                                    # the adapter's clock
+        self.slept = []
+        mock.patch.object(ibkr_webapi.time, "monotonic", side_effect=lambda: self.now).start()
+        mock.patch.object(ibkr_webapi.time, "sleep", side_effect=self.wait).start()
         self.addCleanup(mock.patch.stopall)
         mock.patch.dict(sys.modules, {"ibind": self.fake_ibind}).start()
         self.b = ibkr_webapi.IBKRWebAPIBroker(account_id="U0", paper=False)
@@ -722,7 +821,14 @@ class AdapterExecutionsTests(unittest.TestCase):
         self.ensured = []
         self.b._ensure_brokerage_session = lambda c=None: self.ensured.append(c)
 
+    def wait(self, seconds):
+        self.slept.append(seconds)
+        self.now += seconds
+
     def answers(self, *replies):
+        """The next replies of the endpoint, asked a minute after the last."""
+        self.now += 60
+        self.client.trades.reset_mock()
         self.client.trades.side_effect = [
             r if isinstance(r, Exception) else _Result(r) for r in replies]
 
@@ -732,25 +838,133 @@ class AdapterExecutionsTests(unittest.TestCase):
             "execution_id": "0000e0d5.1", "order_id": "1234567890", "coid": "kt-123-1",
             "side": "SELL", "shares": 100, "price": 3000.5, "time": "20261218-01:02:03"}])
         self.client.trades.assert_called_once_with(days="7", account_id="U0")
-        self.sleep.assert_not_called()
+        self.assertEqual(self.slept, [])
         self.assertEqual(self.ensured, [self.client])        # the brokerage session first
 
-    def test_an_empty_answer_is_asked_for_once_more(self):
-        # The first call of a session answers empty; the fill came on the next.
+    def test_the_first_answer_of_a_session_is_asked_for_once_more_if_empty(self):
+        # Seen on the account: no row, and the fill on the next call.
         self.answers([], [seen_row()])
         self.assertEqual([r["coid"] for r in self.b.get_executions()], ["kt-123-1"])
         self.assertEqual(self.client.trades.call_count, 2)
-        self.sleep.assert_called_once_with(5.5)              # IBKR: one request per 5 s
+        self.assertEqual(self.slept, [5.5])                  # IBKR: one request per 5 s
 
     def test_empty_twice_is_no_executions(self):
         self.answers([], [])
         self.assertEqual(self.b.get_executions(), [])
         self.assertEqual(self.client.trades.call_count, 2)
 
+    def test_a_session_that_has_answered_is_believed_when_it_says_empty(self):
+        self.answers([], [])
+        self.b.get_executions()
+        self.answers([])                                     # a minute later
+        self.assertEqual(self.b.get_executions(), [])
+        self.assertEqual(self.client.trades.call_count, 1)
+        self.assertEqual(self.slept, [5.5])                  # only the first time
+        self.answers([seen_row()])
+        self.b.get_executions()
+        self.answers([])                                     # rows before, none now
+        self.assertEqual(self.b.get_executions(), [])
+        self.assertEqual(self.client.trades.call_count, 1)
+
+    def test_a_new_client_is_a_new_session(self):
+        self.answers([], [])
+        self.b.get_executions()
+        self.b._client = self.client = mock.MagicMock()      # reconnected
+        self.answers([], [seen_row()])
+        self.assertEqual(len(self.b.get_executions()), 1)
+        self.assertEqual(self.client.trades.call_count, 2)
+        self.assertEqual(self.slept, [5.5, 5.5])
+
+    def test_a_session_started_again_is_a_new_session(self):
+        self.answers([], [])
+        self.b.get_executions()
+        # The real session check finds the session gone and starts it again.
+        self.client.authentication_status.side_effect = [
+            _Result({"established": False}), _Result({"established": True})]
+        ibkr_webapi.IBKRWebAPIBroker._ensure_brokerage_session(self.b, self.client)
+        self.client.initialize_brokerage_session.assert_called_once_with()
+        self.answers([], [seen_row()])
+        self.assertEqual(len(self.b.get_executions()), 1)
+        self.assertEqual(self.client.trades.call_count, 2)
+
+    def test_a_session_that_is_still_there_stays_believed(self):
+        self.answers([], [])
+        self.b.get_executions()
+        self.client.authentication_status.return_value = _Result({"established": True})
+        ibkr_webapi.IBKRWebAPIBroker._ensure_brokerage_session(self.b, self.client)
+        self.client.initialize_brokerage_session.assert_not_called()
+        self.answers([])
+        self.assertEqual(self.b.get_executions(), [])
+        self.assertEqual(self.client.trades.call_count, 1)
+
+    def test_asked_again_within_the_gap_the_last_rows_are_given_without_a_request(self):
+        # Several orders are looked for in one poll, and IBKR shuts out a
+        # client that asks faster than once in 5 s, from every endpoint.
+        self.answers([seen_row()], [seen_row(order_ref="kt-9")])
+        first = self.b.get_executions()
+        for later in (0.0, 1.0, 5.4):
+            self.now = 1060.0 + later
+            self.assertEqual(self.b.get_executions(), first)
+        self.assertEqual(self.client.trades.call_count, 1)
+        self.now = 1060.0 + 5.5
+        self.assertEqual(self.b.get_executions()[0]["coid"], "kt-9")
+        self.assertEqual(self.client.trades.call_count, 2)
+        self.assertEqual(self.slept, [])                     # nobody waits for the gap
+
+    def test_the_rows_given_again_are_not_the_ones_a_caller_changed(self):
+        self.answers([seen_row()])
+        first = self.b.get_executions()
+        first[0]["shares"] = 1
+        first.append("x")
+        again = self.b.get_executions()                      # the kept rows
+        self.assertEqual([r["shares"] for r in again], [100])
+        again[0]["shares"] = 2
+        again.append("y")
+        self.assertEqual([r["shares"] for r in self.b.get_executions()], [100])
+        self.assertEqual(self.client.trades.call_count, 1)
+
+    def test_requests_are_never_closer_than_the_gap(self):
+        asked = []
+        self.answers(*([[]] * 2 + [[seen_row()]] * 50))
+        self.client.trades.side_effect = lambda **kw: asked.append(self.now) or _Result(
+            [] if len(asked) <= 2 else [seen_row()])
+        for step in range(400):                              # a caller every 0.7 s
+            self.now += 0.7
+            self.b.get_executions()
+        gaps = [b - a for a, b in zip(asked, asked[1:])]
+        self.assertGreater(len(asked), 40)
+        self.assertGreaterEqual(min(gaps), 5.5)
+
+    def test_after_a_request_that_failed_it_is_not_asked_again_within_the_gap(self):
+        self.answers(TimeoutError("read timed out"), [seen_row()])
+        with self.assertRaises(TimeoutError):
+            self.b.get_executions()
+        self.now += 3
+        with self.assertRaisesRegex(RuntimeError, "were asked for 3 s ago without a usable "
+                                                  "answer; not asked again within 5.5 s"):
+            self.b.get_executions()
+        self.assertEqual(self.client.trades.call_count, 1)
+        self.now += 2.5
+        self.assertEqual(len(self.b.get_executions()), 1)
+        self.assertEqual(self.client.trades.call_count, 2)
+
+    def test_another_span_within_the_gap_is_not_answered_from_the_last_rows(self):
+        self.answers([seen_row()], [seen_row()])
+        self.b.get_executions(7)
+        with self.assertRaisesRegex(RuntimeError, "not asked again within"):
+            self.b.get_executions(1)
+        self.assertEqual(self.client.trades.call_count, 1)
+
+    def test_a_clock_that_went_backwards_asks(self):
+        self.answers([seen_row()], [seen_row()])
+        self.b.get_executions()
+        self.now -= 500
+        self.b.get_executions()
+        self.assertEqual(self.client.trades.call_count, 2)
+
     def test_the_span_is_one_to_seven_days(self):
         for asked, sent in ((7, "7"), (1, "1"), (3, "3"), (0, "1"), (-2, "1"), (30, "7")):
             with self.subTest(asked=asked):
-                self.client.trades.reset_mock()
                 self.answers([seen_row()])
                 self.b.get_executions(asked)
                 self.client.trades.assert_called_once_with(days=sent, account_id="U0")
@@ -766,11 +980,14 @@ class AdapterExecutionsTests(unittest.TestCase):
         self.answers(TimeoutError("read timed out"))
         with self.assertRaises(TimeoutError):
             self.b.get_executions()
+        self.b._executions_primed = None
         self.answers([], ConnectionError("reset"))           # on the second call as well
         with self.assertRaises(ConnectionError):
             self.b.get_executions()
+        self.assertIsNone(self.b._executions_primed)         # that session has not answered
 
     def test_a_result_without_data_attribute_is_read_as_it_is(self):
+        self.answers()
         self.client.trades.side_effect = [[seen_row()]]
         self.assertEqual(len(self.b.get_executions()), 1)
 

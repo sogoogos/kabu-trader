@@ -50,9 +50,15 @@ _TERMINAL_STATUSES = {"Filled", "Cancelled", "ApiCancelled", "Inactive", "Reject
 
 # /iserver/account/trades answers the first call of a session with an empty
 # list: on the live account, 2026-12-18, a session opened afresh got no row
-# and, two seconds later, the day's fill. So an empty answer is asked for
-# once more. IBKR allows this endpoint one request per 5 s.
-_EXECUTIONS_RETRY_GAP_S = 5.5
+# and, two seconds later, the day's fill. So the first answer of a session,
+# if empty, is asked for once more.
+#
+# IBKR allows this endpoint one request per 5 s; a client that goes faster
+# gets HTTP 429 and its address may be shut out of every endpoint for
+# minutes, the order endpoints included. get_executions therefore never
+# sends two requests closer together than this, whoever asks: within the
+# gap the rows of the last answer are given again.
+_EXECUTIONS_MIN_GAP_S = 5.5
 # The side of an execution row is one letter ("S" was seen); the longer
 # spellings are what other IBKR interfaces use.
 _EXECUTION_SIDES = {"B": "BUY", "BOT": "BUY", "BUY": "BUY",
@@ -188,6 +194,10 @@ class IBKRWebAPIBroker:
         self._client = None
         self._lock = threading.RLock()
         self._conid_cache: dict[str, int] = {}
+        # get_executions: (time asked, days, rows or None) of the last
+        # request, and the client whose session has answered one.
+        self._executions_last: Optional[tuple] = None
+        self._executions_primed = None
         self._last_connect_attempt = 0.0
         self._reconnect_min_interval = 30.0
 
@@ -318,6 +328,9 @@ class IBKRWebAPIBroker:
                 except Exception:
                     pass
                 client.initialize_brokerage_session()
+                # A new brokerage session: its first executions answer may
+                # be empty again (get_executions).
+                self._executions_primed = None
                 time.sleep(2)
             raise ConnectionError(
                 "IBKR brokerage session not established (established=False "
@@ -772,15 +785,28 @@ class IBKRWebAPIBroker:
         rows showed the fill, with the client order id under `order_ref`,
         the order id, size, price and side.
 
-        Raises on transport errors and on a reply that is not a list.
+        Requests are at least _EXECUTIONS_MIN_GAP_S apart: asked again
+        sooner, this returns the rows of the last answer, or raises if that
+        request had none. Raises on transport errors and on a reply that is
+        not a list.
         """
         client = self._ensure()
         # An /iserver endpoint: it needs the brokerage session.
         self._ensure_brokerage_session(client)
         span = str(max(1, min(int(days), 7)))
+        last = self._executions_last
+        if last is not None:
+            age = time.monotonic() - last[0]
+            if 0 <= age < _EXECUTIONS_MIN_GAP_S:
+                if last[2] is not None and last[1] == span:
+                    return [dict(r) for r in last[2]]
+                raise RuntimeError(
+                    f"the executions were asked for {age:.0f} s ago without a "
+                    f"usable answer; not asked again within {_EXECUTIONS_MIN_GAP_S:g} s")
 
         def _fetch():
             with self._lock:
+                self._executions_last = (time.monotonic(), span, None)
                 res = client.trades(days=span, account_id=self.account_id)
             data = res.data if hasattr(res, "data") else res
             if not isinstance(data, list):
@@ -789,11 +815,12 @@ class IBKRWebAPIBroker:
             return data
 
         rows = _fetch()
-        if not rows:
-            # The first call of a session answers empty (see
-            # _EXECUTIONS_RETRY_GAP_S): "no executions" needs a second one.
-            time.sleep(_EXECUTIONS_RETRY_GAP_S)
+        if not rows and self._executions_primed is not client:
+            # The first answer of a session, and it is empty: "no
+            # executions" needs a second one (see _EXECUTIONS_MIN_GAP_S).
+            time.sleep(_EXECUTIONS_MIN_GAP_S)
             rows = _fetch()
+        self._executions_primed = client
         out = []
         for r in rows:
             if not isinstance(r, dict):
@@ -808,7 +835,8 @@ class IBKRWebAPIBroker:
                 "price": _number(r.get("price")),
                 "time": str(r.get("trade_time") or ""),
             })
-        return out
+        self._executions_last = (self._executions_last[0], span, out)
+        return [dict(r) for r in out]
 
     def get_quote(self, ticker: str) -> dict:
         """Snapshot quote. Returns {ticker, bid, ask, last, close}."""
