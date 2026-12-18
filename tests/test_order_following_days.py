@@ -10,9 +10,16 @@ have ended (seen on the live account, 2026-12-18).
 
 What must hold whatever happens: no fill is booked twice, no second order
 goes out beside one that is open, nothing is sold that the broker does not
-hold. And with a broker that answers every read and shows its executions,
-the ledger ends every day with the broker's shares; without the executions
-it does not, which is the gap the lookup closes.
+hold. And with a broker that answers every read, lets any order be followed
+by its id and shows its executions, the ledger ends every day with the
+broker's shares; without the executions it does not, which is the gap the
+lookup closes.
+
+IBKR is not that broker in one respect: the status of an order that ended
+in another session reads "not found" (seen 2026-12-18). A working order
+that ends unseen across a restart of the session is therefore still not
+booked on some days. That gap is older than the lookup and not closed by
+it; test_nothing_is_booked_twice... runs on brokers of that kind too.
 
 No network. Seeded: the same days on every run.
 """
@@ -73,7 +80,8 @@ class Sim:
         self.p_status_fails = rng.choice([0.0, 0.0, 0.15])
         if behaved:
             # Every read answers, and an order of an earlier session can
-            # still be followed by its id.
+            # still be followed by its id (which IBKR does not do for an
+            # order that has ended: see the module docstring).
             self.status_any_session, self.p_list_fails, self.p_status_fails = True, 0.0, 0.0
         if mode == "absent":
             self.get_executions = None

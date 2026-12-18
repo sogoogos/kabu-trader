@@ -589,8 +589,14 @@ class IBKRWebAPIBroker:
             {order_id, status, filled_shares, avg_fill_price}
         with cumulative fills. Same endpoint and parsing as place_order's
         poll. status is "" when the reply carries none; raises on transport
-        errors. # VERIFY: reply for an order from an earlier session (expired
-        DAY order) has not been observed.
+        errors.
+
+        It answers for the orders the brokerage session knows. Seen
+        2026-12-18: asked from a session opened later for an order that had
+        filled, the broker answered HTTP 503 "Order <id> is not found"
+        (ibind raises ExternalBrokerError). The fill of such an order is in
+        the executions (get_executions). # VERIFY: an order that is still
+        working when the session is started again; an expired DAY order.
         """
         client = self._ensure()
         # Order endpoints reject a de-established brokerage session.
@@ -762,8 +768,9 @@ class IBKRWebAPIBroker:
         it has filled. The order list (get_orders) shows an order that has
         ended only to the brokerage session that placed it: on the live
         account, 2026-12-18, a session opened after an order had filled listed
-        no order at all, while these rows showed the fill, with the client
-        order id under `order_ref`, the order id, size, price and side.
+        no order at all and could not read its status by its id, while these
+        rows showed the fill, with the client order id under `order_ref`,
+        the order id, size, price and side.
 
         Raises on transport errors and on a reply that is not a list.
         """

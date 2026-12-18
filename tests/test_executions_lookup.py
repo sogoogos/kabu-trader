@@ -78,6 +78,7 @@ class Broker:
         self.status = {}
         self.list_reads = 0
         self.execution_reads = []       # the arguments of each read
+        self.status_reads = []
 
     def get_positions(self, fresh=False):
         return [{"ticker": t, "shares": s} for t, s in self.positions.items()]
@@ -95,6 +96,7 @@ class Broker:
         return dict(reply)
 
     def get_order_status(self, order_id):
+        self.status_reads.append(str(order_id))
         reply = self.status.get(str(order_id), {})
         if isinstance(reply, Exception):
             raise reply
@@ -186,6 +188,7 @@ class LostSellInTheExecutionsTests(_Case):
                          [("SELL", 100, 890.0, "stop_loss")])
         self.assertEqual((t.positions, t.pending_orders, t._resend), ({}, {}, {}))
         self.assertEqual(len(b.placed), 1)                   # one order, ever
+        self.assertEqual(b.status_reads, [])                 # its status would read "not found"
         self.assertEqual(self.subjects(), [
             "[kabu-trader] Live SELL not confirmed: 7203.T", FOUND])
         body = self.alerts()[1][1]
@@ -407,86 +410,123 @@ class LostSellInTheExecutionsTests(_Case):
 
 
 class PartFilledInTheExecutionsTests(_Case):
+    """The executions show a part of the order. The part is booked. The
+    order id the rows give is not used to follow the rest: the order is not
+    in this session's list, and the status of such an order reads "not
+    found" (seen 2026-12-18). The looks go on."""
+
     def lost_sell(self, executions):
         b = Broker(place=[lost(), dict(FILLED, filled_shares=200)], executions=executions)
         t = self.trader(b, shares=300)
         self.stop(t, 0)
         return b, t
 
-    def test_the_filled_part_is_booked_and_the_order_followed_by_its_id(self):
+    def test_the_filled_part_is_booked_and_the_order_stays_looked_for(self):
         b, t = self.lost_sell([fill(100, 890.0)])
         b.positions = {"7203.T": 200}
-        trades = self.tick(t, 1)
+        b.status["9"] = RuntimeError("503 Order 9 is not found")
+        trades = t.poll_pending_orders(at(1))
         self.assertEqual([(x["action"], x["shares"], x["price"]) for x in trades],
                          [("SELL", 100, 890.0)])
         self.assertEqual(t.positions["7203.T"].shares, 200)
         order = t.pending_orders["7203.T"]
-        self.assertEqual((order["order_id"], order["filled"]), ("9", 100))
-        for key in ("unconfirmed", "absent_checks", "looked_at"):
-            self.assertNotIn(key, order)
-        body = self.alerts()[-1][1]
-        self.assertIn("has filled in part: the broker's executions show 100 of 300 share(s) "
-                      "under its client order id (order 9). Booked at the fill price. "
-                      "The rest is followed as order 9.", body)
-        self.assertEqual(len(b.placed), 1)                   # no second SELL beside it
-        # From here on it is an order with an id: the status read books the rest.
-        b.status["9"] = {"status": "Filled", "filled_shares": 300, "avg_fill_price": 886.0}
-        b.positions = {}
-        trades = self.tick(t, 2)
-        self.assertEqual([(x["action"], x["shares"]) for x in trades], [("SELL", 200)])
-        self.assertAlmostEqual(trades[0]["price"], (300 * 886.0 - 100 * 890.0) / 200)
-        self.assertEqual((t.positions, t.pending_orders), ({}, {}))
-        self.assertEqual(len(b.execution_reads), 1)          # not read again
-
-    def test_a_rest_the_broker_ended_is_sold_by_a_new_order(self):
-        b, t = self.lost_sell([fill(100, 890.0)])
-        b.positions = {"7203.T": 200}
-        b.status["9"] = {"status": "Cancelled", "filled_shares": 100, "avg_fill_price": 890.0}
-        trades = self.tick(t, 1)                             # booked, ended, sent again
-        self.assertEqual([(x["action"], x["shares"]) for x in trades],
-                         [("SELL", 100), ("SELL", 200)])
-        self.assertEqual((b.placed[1]["shares"], "coid" in b.placed[1]), (200, False))
-        self.assertEqual((t.positions, t.pending_orders), ({}, {}))
-
-    def test_without_an_order_id_the_part_is_booked_and_the_looks_go_on(self):
-        b, t = self.lost_sell([fill(100, 890.0, order_id="")])
-        b.positions = {"7203.T": 200}
-        trades = t.poll_pending_orders(at(1))
-        self.assertEqual([(x["action"], x["shares"]) for x in trades], [("SELL", 100)])
-        order = t.pending_orders["7203.T"]
         self.assertEqual((order["order_id"], order["filled"], order["absent_checks"]),
                          ("", 100, 1))
         self.assertIs(order["unconfirmed"], True)
-        self.assertIn("(order id not given). Booked at the fill price. The rest is still "
-                      "looked for in the broker's order list.", self.alerts()[-1][1])
-        # The same rows at the next look: nothing is booked or said twice.
+        self.assertEqual(b.status_reads, [])                 # the id is not asked about
+        self.assertIn("has filled in part: the broker's executions show 100 of 300 share(s) "
+                      "under its client order id (order 9). Booked at the fill price. "
+                      "The rest is still looked for in the broker's order list.",
+                      self.alerts()[-1][1])
+        self.assertEqual(len(b.placed), 1)                   # no second SELL yet
+
+    def test_the_same_rows_at_the_next_look_are_not_booked_or_announced_again(self):
+        b, t = self.lost_sell([fill(100, 890.0)])
+        b.positions = {"7203.T": 200}
+        t.poll_pending_orders(at(1))
         found = self.subjects().count(FOUND)
         self.assertEqual(t.poll_pending_orders(at(2)), [])
         self.assertEqual(self.subjects().count(FOUND), found)
         self.assertEqual(t.positions["7203.T"].shares, 200)
-        self.assertNotIn("7203.T", t.pending_orders)         # look 2 of 2: sent again
-        self.assertEqual(t._resend["7203.T"]["coid"], COID)
 
-    def test_rows_under_two_order_ids_give_no_id_to_follow(self):
-        b, t = self.lost_sell([fill(100, 890.0, order_id="9", eid="a"),
-                               fill(100, 892.0, order_id="10", eid="b")])
-        b.positions = {"7203.T": 100}
-        trades = t.poll_pending_orders(at(1))
-        self.assertEqual([(x["action"], x["shares"]) for x in trades], [("SELL", 200)])
+    def test_when_the_looks_run_out_no_second_order_is_sent_for_the_rest(self):
+        # A second SELL under the same client order id would be refused as
+        # a twin, or, if it were not, its fills would stand with the first
+        # one's and the part booked here would be booked again.
+        b, t = self.lost_sell([fill(100, 890.0)])
+        b.positions = {"7203.T": 200}
+        self.assertEqual([x["shares"] for x in self.tick(t, 1)], [100])     # look 1 of 2
+        for minute in (2, 3, 4):
+            self.assertEqual(self.tick(t, minute), [])
+        self.assertEqual(len(b.placed), 1)
+        self.assertEqual(t._resend, {})
+        self.assertEqual(t.positions["7203.T"].shares, 200)
         order = t.pending_orders["7203.T"]
-        self.assertEqual((order["order_id"], order["filled"]), ("", 200))
-        self.assertIs(order["unconfirmed"], True)
+        self.assertEqual((order["filled"], order["absent_checks"] >= 2), (100, True))
+        subject, body = self.alerts()[-1]
+        self.assertEqual(subject,
+                         "[kabu-trader] Live SELL part filled, its rest not found: 7203.T")
+        self.assertEqual(self.subjects().count(subject), 1)                 # said once
+        self.assertIn("The SELL for 7203.T whose reply was lost has 100 of 300 share(s) "
+                      "filled, and its rest is not in the broker's order list after 2 look(s). "
+                      "The rest has probably ended. It stays tracked until the end of the "
+                      "trading day, so that a fill that shows up after all is booked; no other "
+                      "7203.T order is sent meanwhile, its stop included. Check the position at "
+                      "the broker and sell the rest there if it is still held.", body)
+        self.assertNotIn("not placed", body)
 
-    def test_a_part_that_grows_is_booked_as_it_grows(self):
-        b, t = self.lost_sell([fill(100, 890.0, order_id="", eid="a")])
+    def test_the_next_day_the_rest_is_an_order_of_its_own(self):
+        b, t = self.lost_sell([fill(100, 890.0)])
+        b.positions = {"7203.T": 200}
+        for minute in (1, 2, 3):
+            self.tick(t, minute)
+        b.place = dict(FILLED, filled_shares=200, avg_fill_price=880.0)
+        trades = self.tick(t, 0, "2026-12-11")
+        self.assertEqual([(x["action"], x["shares"]) for x in trades], [("SELL", 200)])
+        self.assertEqual((b.placed[1]["shares"], "coid" in b.placed[1]), (200, False))
+        self.assertEqual((t.positions, t.pending_orders), ({}, {}))
+
+    def test_a_rest_the_list_shows_after_all_is_followed_like_any_order(self):
+        b, t = self.lost_sell([fill(100, 890.0)])
         b.positions = {"7203.T": 200}
         t.poll_pending_orders(at(1))
-        b.executions.append(fill(200, 880.0, order_id="", eid="b"))
+        b.orders = [{"order_id": "9", "coid": COID, "ticker": "7203.T", "side": "SELL",
+                     "status": "Submitted", "shares": 300}]
+        b.status["9"] = {"status": "Filled", "filled_shares": 300, "avg_fill_price": 886.0}
+        b.positions = {}
+        trades = t.poll_pending_orders(at(2))
+        self.assertEqual([(x["action"], x["shares"]) for x in trades], [("SELL", 200)])
+        self.assertAlmostEqual(trades[0]["price"], (300 * 886.0 - 100 * 890.0) / 200)
+        self.assertEqual((t.positions, t.pending_orders), ({}, {}))
+        self.assertEqual(len(b.placed), 1)
+        self.assertEqual(len(b.execution_reads), 1)          # not read again
+
+    def test_rows_without_an_order_id_or_under_two_are_booked_all_the_same(self):
+        for rows, booked in (([fill(100, 890.0, order_id="")], 100),
+                             ([fill(100, 890.0, order_id="9", eid="a"),
+                               fill(100, 892.0, order_id="10", eid="b")], 200)):
+            with self.subTest(booked=booked):
+                b, t = self.lost_sell(rows)
+                b.positions = {"7203.T": 300 - booked}
+                trades = t.poll_pending_orders(at(1))
+                self.assertEqual([(x["action"], x["shares"]) for x in trades],
+                                 [("SELL", booked)])
+                order = t.pending_orders["7203.T"]
+                self.assertEqual((order["order_id"], order["filled"]), ("", booked))
+                self.assertIn("(order id not given)", self.alerts()[-1][1])
+
+    def test_a_part_that_grows_is_booked_as_it_grows(self):
+        b, t = self.lost_sell([fill(100, 890.0, eid="a")])
+        b.positions = {"7203.T": 200}
+        t.poll_pending_orders(at(1))
+        b.executions.append(fill(200, 880.0, eid="b"))
         b.positions = {}
         trades = t.poll_pending_orders(at(2))
         self.assertEqual([(x["action"], x["shares"], x["price"]) for x in trades],
                          [("SELL", 200, 880.0)])
         self.assertEqual((t.positions, t.pending_orders, t._resend), ({}, {}, {}))
+        self.assertIn("has filled: the broker's executions show 300 of 300 share(s)",
+                      self.alerts()[-1][1])
 
 
 # ---------------------------------------------------------------------------- BUY
@@ -583,15 +623,43 @@ class LostBuyInTheExecutionsTests(_Case):
         b = Broker(positions={}, place=lost("kt-2-200"))
         t = self.trader(b, held=False, position_size_pct=0.2)
         self.buy(t, 0)
-        ordered = t.pending_orders["6758.T"]["shares"]
-        self.assertEqual(ordered, 200)
+        self.assertEqual(t.pending_orders["6758.T"]["shares"], 200)
         b.executions = [self.bought(100)]
         trades = t.poll_pending_orders(at(1))
         self.assertEqual([(x["action"], x["shares"]) for x in trades], [("BUY", 100)])
         self.assertEqual(t.positions["6758.T"].shares, 100)
         order = t.pending_orders["6758.T"]
-        self.assertEqual((order["order_id"], order["filled"]), ("7", 100))
-        self.assertNotIn("unconfirmed", order)
+        self.assertEqual((order["order_id"], order["filled"]), ("", 100))
+        self.assertIs(order["unconfirmed"], True)
+        self.assertEqual(b.status_reads, [])
+        # The looks run out: it stays tracked for the day, and the alert
+        # does not say "was not placed" of an order that has a fill.
+        t.poll_pending_orders(at(2))
+        subject, body = self.alerts()[-1]
+        self.assertEqual(subject, "[kabu-trader] Live BUY part filled, its rest not found: 6758.T")
+        self.assertIn("The BUY for 6758.T whose reply was lost has 100 of 200 share(s) filled, "
+                      "and its rest is not in the broker's order list after 2 look(s). The rest "
+                      "has probably ended. It stays tracked until the end of the trading day",
+                      body)
+        self.assertTrue(body.endswith("no other 6758.T order is sent meanwhile."))
+        self.assertNotIn("was not placed", body)
+        self.assertIn("6758.T", t.pending_orders)
+        # A later fill of the rest is still booked.
+        b.executions.append(self.bought(100, 1010.0, eid="e2"))
+        trades = t.poll_pending_orders(at(3))
+        self.assertEqual([(x["action"], x["shares"], x["price"]) for x in trades],
+                         [("BUY", 100, 1010.0)])
+        self.assertEqual((t.positions["6758.T"].shares, t.pending_orders), (200, {}))
+
+    def test_the_alert_for_a_buy_without_a_fill_keeps_its_wording(self):
+        b, t = self.lost_buy()
+        t.poll_pending_orders(at(1))
+        t.poll_pending_orders(at(2))
+        self.assertIn("The BUY for 6758.T whose reply was lost is not in the broker's order "
+                      "list after 2 look(s). It probably was not placed. It stays tracked "
+                      "until the end of the trading day, so that a fill that shows up after "
+                      "all is booked; no other 6758.T order is sent meanwhile.",
+                      self.alerts()[-1][1])
 
 
 class MonitorAnnouncesTests(_Case):
