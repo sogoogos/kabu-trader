@@ -484,9 +484,9 @@ class IBKRWebAPIBroker:
         outside_rth: bool = False, coid: Optional[str] = None,
     ) -> dict:
         """Place a buy/sell order. Returns broker fill info (same shape as
-        IBKRBroker.place_order):
+        IBKRBroker.place_order, plus the client order id it was sent under):
             {order_id, perm_id, status, ticker, side, shares,
-             filled_shares, avg_fill_price}
+             filled_shares, avg_fill_price, coid}
 
         Raises OrderOutcomeUnknown when the request was made and the error
         is not the broker's refusal (see _order_refused): the order may be
@@ -594,6 +594,8 @@ class IBKRWebAPIBroker:
             "shares": int(shares),
             "filled_shares": filled,
             "avg_fill_price": avg_price,
+            # The id the order's executions carry (get_executions).
+            "coid": coid,
         }
 
     def get_order_status(self, order_id) -> dict:

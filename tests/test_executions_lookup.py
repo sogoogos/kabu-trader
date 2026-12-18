@@ -238,6 +238,7 @@ class LostSellInTheExecutionsTests(_Case):
         b, t = self.lost_sell(executions=[fill()])
         b.orders = [{"order_id": "9", "coid": COID, "ticker": "7203.T", "side": "SELL",
                      "status": "Submitted", "shares": 100}]
+        b.status["9"] = {"status": "Submitted", "filled_shares": 0}     # and its status reads
         self.assertEqual(self.tick(t, 1), [])
         self.assertEqual(b.execution_reads, [])
         self.assertEqual(t.pending_orders["7203.T"]["order_id"], "9")

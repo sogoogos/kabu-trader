@@ -1915,6 +1915,10 @@ class PaperTrader:
             "signal_price": float(signal_price),
             "submitted_at": timestamp,
         }
+        if result.get("coid"):
+            # What its executions carry: the way to tell them if the order
+            # can no longer be followed by its id (_executed).
+            order["coid"] = str(result["coid"])
         order.update(meta)
         try:
             return self._book_order_reply(side, ticker, ordered, signal_price,
@@ -2064,6 +2068,10 @@ class PaperTrader:
         terminal status, or — once its trading day is over — when the
         broker's order list no longer shows it working (_resolve_past_day).
         A single failed status read never ends it.
+
+        While the status cannot be read, the fills are taken from the
+        broker's executions (_book_unseen_fills): an order that ended in
+        another session has no status any more.
         """
         changed = False
         early: List[dict] = []           # booked from the broker's executions
@@ -2100,6 +2108,12 @@ class PaperTrader:
             before = order["filled"]
             trade = self._book_cumulative(ticker, order, cum, avg,
                                           status, label, timestamp)
+            changed |= order["filled"] != before
+        elif order.get("order_id") and self._executions_due(ticker, order, timestamp):
+            # The status cannot be read. If the order has filled, the
+            # executions show it, whichever session it ended in.
+            before = order["filled"]
+            trade = self._book_unseen_fills(ticker, order, label, err, timestamp)
             changed |= order["filled"] != before
 
         booked = early + ([trade] if trade else [])
@@ -2168,6 +2182,8 @@ class PaperTrader:
         with the broker's order list instead of trusting a status string
         that may never change (which used to block the ticker's stops
         forever) or a single failed read (which used to drop it at once).
+        Before it is given up, what the broker's executions show of it is
+        booked (_book_unseen_fills).
         Returns (trade booked or None, True) — the ledger always changes."""
         try:
             rows = self.live_broker.get_orders() or []
@@ -2178,7 +2194,12 @@ class PaperTrader:
                       f"{status or 'unavailable'} and the order list failed ({e}) "
                       f"— check {order['check_failures']}/{_PAST_DAY_CHECK_LIMIT}; will retry")
                 return None, True
+            # Given up. What the executions show of it is booked first; if
+            # that is the whole order there is nothing left to be unsure of.
+            trade = self._book_unseen_fills(ticker, order, label, err, timestamp)
             del self.pending_orders[ticker]
+            if order["filled"] >= order["shares"]:
+                return trade, True
             self._alert_live(
                 f"Live {order['side']} order status unknown: {ticker}",
                 f"{label} (sent {order['submitted_at']}) could not be confirmed "
@@ -2186,7 +2207,7 @@ class PaperTrader:
                 f"{status or 'unavailable: ' + str(err or 'empty reply')}, order "
                 f"list: {e}); {order['filled']}/{order['shares']} shares booked. "
                 f"No longer tracked; ledger left as is — run reconcile.")
-            return None, True
+            return trade, True
         order["check_failures"] = 0
         # An order tracked without an id must not match a row that has none.
         row = next((o for o in rows if order["order_id"]
@@ -2206,14 +2227,19 @@ class PaperTrader:
             del self.pending_orders[ticker]
             self._alert_ended_short(ticker, order, label, row_status, timestamp)
             return trade, True
+        # Not in the list: the list of a later session never shows an order
+        # that ended before it. The executions do (seven days).
+        trade = self._book_unseen_fills(ticker, order, label, err, timestamp)
         del self.pending_orders[ticker]
+        if order["filled"] >= order["shares"]:
+            return trade, True
         self._alert_live(
             f"Live {order['side']} order status unknown: {ticker}",
             f"{label} (sent {order['submitted_at']}) is no longer in the broker's "
             f"order list and its last status was {status or 'unavailable'}; "
             f"{order['filled']}/{order['shares']} shares booked. No longer "
             f"tracked; ledger left as is — run reconcile.")
-        return None, True
+        return trade, True
 
     def _find_order_row(self, ticker: str, order: dict):
         """Look for a tracked order that has no id in the broker's order
@@ -2474,38 +2500,11 @@ class PaperTrader:
         appear in the list or has ended; the looks that follow tell which,
         and no second order is sent for it (_resolve_unconfirmed).
         """
-        coid = order.get("coid") or ""
-        read = getattr(self.live_broker, "get_executions", None)
-        if not coid or read is None:
-            return ""
         side = order["side"]
-        try:
-            rows, seen = [], set()
-            for r in read() or []:
-                if not isinstance(r, dict) or (r.get("coid") or "") != coid:
-                    continue
-                if (r.get("side") or side) != side:
-                    print(f"Live {side} {ticker}: an execution under its client "
-                          f"order id is a {r.get('side')}; not taken for it")
-                    continue
-                shares, price = int(r.get("shares") or 0), float(r.get("price") or 0)
-                if shares <= 0:
-                    continue
-                oid = str(r.get("order_id") or "")
-                # Without an execution id a row is told from another by what
-                # it says: two that say the same count once.
-                key = r.get("execution_id") or (oid, shares, price, str(r.get("time") or ""))
-                if key in seen:
-                    continue
-                seen.add(key)
-                rows.append((shares, price, oid))
-        except Exception as e:  # noqa: BLE001
-            print(f"Live {side} {ticker}: executions unavailable "
-                  f"({type(e).__name__}: {e})")
-            return "unread"
+        state, rows = self._executed(ticker, order)
+        if state != "rows":
+            return "part" if state == "none" and order["filled"] else state
         total = sum(shares for shares, _, _ in rows)
-        if total <= 0:
-            return "part" if order["filled"] else "none"
         if total > order["shares"]:
             # Two orders under one client order id, or rows given twice in
             # a way the check above does not see: either needs a person.
@@ -2547,11 +2546,113 @@ class PaperTrader:
                          found, echo=False)
         return "done" if full else "part"
 
+    def _executed(self, ticker: str, order: dict):
+        """The rows of the broker's executions that belong to `order`, each
+        as (shares, price, order id). Returns (state, rows):
+
+            "rows"    there are some
+            "none"    the executions were read and show nothing of it
+            "unread"  they could not be read
+            ""        not asked: nothing to tell the order by, or the
+                      adapter has no executions
+
+        An order is told by its order id; if no row carries that id, or the
+        order has none, by its client order id. The first is exact. The
+        second is what the broker was seen to keep (2026-12-18: `order_ref`
+        on the execution row is the id the order was sent under), and it is
+        all there is for an order whose reply was lost. Rows of the other
+        side are not taken, and a row given twice counts once.
+        """
+        coid = order.get("coid") or ""
+        oid = str(order.get("order_id") or "")
+        read = getattr(self.live_broker, "get_executions", None)
+        if not (coid or oid) or read is None:
+            return "", []
+        side = order["side"]
+        try:
+            by_id, by_coid, seen = [], [], set()
+            for r in read() or []:
+                if not isinstance(r, dict):
+                    continue
+                row_oid = str(r.get("order_id") or "")
+                if oid and row_oid == oid:
+                    how, rows = "order id", by_id
+                elif coid and (r.get("coid") or "") == coid:
+                    how, rows = "client order id", by_coid
+                else:
+                    continue
+                if (r.get("side") or side) != side:
+                    print(f"Live {side} {ticker}: an execution under its {how} "
+                          f"is a {r.get('side')}; not taken for it")
+                    continue
+                shares, price = int(r.get("shares") or 0), float(r.get("price") or 0)
+                if shares <= 0:
+                    continue
+                # Without an execution id a row is told from another by what
+                # it says: two that say the same count once.
+                key = r.get("execution_id") or (row_oid, shares, price,
+                                                str(r.get("time") or ""))
+                if key in seen:
+                    continue
+                seen.add(key)
+                rows.append((shares, price, row_oid))
+        except Exception as e:  # noqa: BLE001
+            print(f"Live {side} {ticker}: executions unavailable "
+                  f"({type(e).__name__}: {e})")
+            return "unread", []
+        rows = by_id or by_coid
+        return ("rows" if rows else "none"), rows
+
+    def _book_unseen_fills(self, ticker: str, order: dict, label: str, err,
+                           timestamp: str) -> Optional[dict]:
+        """The status of a tracked order cannot be read: book what the
+        broker's executions show of it. Returns the trade booked, if any.
+
+        The status endpoint answers for the orders the brokerage session
+        knows. For an order that ended in another session it answers "not
+        found" (seen 2026-12-18), and it goes on doing so: a working order
+        that filled while nobody looked and whose session was then started
+        again was never booked. A BUY left shares at the broker without a
+        stop; a SELL left the position in the ledger. The executions are
+        shown to every session.
+
+        Only fills are taken from them. Whether an order that is not
+        filled in full has ended is not decided here: it stays tracked as
+        before, and no order is sent because of what this found.
+        """
+        state, rows = self._executed(ticker, order)
+        if state != "rows":
+            return None
+        total = sum(shares for shares, _, _ in rows)
+        if total > order["shares"]:
+            over = (f"The broker's executions show {total} share(s) for {label}; "
+                    f"the order was for {order['shares']}. Booking "
+                    f"{order['shares']}. Compare the position at the broker with "
+                    f"the ledger.")
+            print(over)
+            self._alert_live(f"Live {order['side']} executions exceed the order: "
+                             f"{ticker}", over, echo=False)
+        cum = min(total, order["shares"])
+        if cum <= order["filled"]:
+            return None
+        priced = all(price > 0 for _, price, _ in rows)
+        value = sum(shares * (price if price > 0 else order["signal_price"])
+                    for shares, price, _ in rows)
+        trade = self._book_cumulative(ticker, order, cum, value / total,
+                                      "read from the executions", label, timestamp)
+        print(f"{label}: status unavailable ({err or 'empty reply'}); "
+              f"{order['filled']}/{order['shares']} filled according to the "
+              f"broker's executions"
+              + ("" if priced else ", booked at the signal price where they gave none"))
+        return trade
+
     def _executions_due(self, ticker: str, order: dict, timestamp: str) -> bool:
-        """While the order list cannot be read, whether the executions are
-        to be read for this order now: at most every _UNCONFIRMED_LOOK_GAP_S
-        (a full cycle polls twice within seconds). Kept in memory only."""
-        if (not order.get("coid")
+        """Whether the executions are to be read for this order now, where
+        they are read without a look being counted (the order list or the
+        order's status cannot be read): at most every
+        _UNCONFIRMED_LOOK_GAP_S (a full cycle polls twice within seconds).
+        Kept in memory only."""
+        if (not (order.get("coid") or order.get("order_id"))
                 or getattr(self.live_broker, "get_executions", None) is None):
             return False
         now = self._parse_timestamp(timestamp)

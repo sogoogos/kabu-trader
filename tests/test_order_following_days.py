@@ -10,16 +10,16 @@ have ended (seen on the live account, 2026-12-18).
 
 What must hold whatever happens: no fill is booked twice, no second order
 goes out beside one that is open, nothing is sold that the broker does not
-hold. And with a broker that answers every read, lets any order be followed
-by its id and shows its executions, the ledger ends every day with the
-broker's shares; without the executions it does not, which is the gap the
-lookup closes.
+hold.
 
-IBKR is not that broker in one respect: the status of an order that ended
-in another session reads "not found" (seen 2026-12-18). A working order
-that ends unseen across a restart of the session is therefore still not
-booked on some days. That gap is older than the lookup and not closed by
-it; test_nothing_is_booked_twice... runs on brokers of that kind too.
+And with a broker that answers every read and shows its executions, the
+ledger ends every day with the broker's shares. That broker is IBKR as it
+was seen on 2026-12-18: the order list does not show an order that ended
+in an earlier session, and the status of such an order reads "not found".
+Without the executions the ledger does not end right on a good part of the
+same days: an order whose reply was lost and that filled is never found
+(issue #73), and a working order that filled unseen across a restart of
+the session is never booked.
 
 No network. Seeded: the same days on every run.
 """
@@ -83,10 +83,9 @@ class Sim:
         self.rows_have_ids = rng.random() < 0.6
         self.rows_repeat = rng.random() < 0.25
         if behaved:
-            # Every read answers, and an order of an earlier session can
-            # still be followed by its id (which IBKR does not do for an
-            # order that has ended: see the module docstring).
-            self.status_any_session, self.p_list_fails, self.p_status_fails = True, 0.0, 0.0
+            # Every read answers. As at IBKR, the status of an order that
+            # ended in an earlier session reads "not found".
+            self.status_any_session, self.p_list_fails, self.p_status_fails = False, 0.0, 0.0
         if mode == "absent":
             self.get_executions = None
 
@@ -160,8 +159,11 @@ class Sim:
             self._fill(o, 100, 995.0)
         if lost:
             raise OrderOutcomeUnknown("TimeoutError: no reply", coid=used)
-        return {"order_id": o["id"], "status": o["status"], "filled_shares": o["filled"],
-                "avg_fill_price": o["value"] / o["filled"] if o["filled"] else 0.0}
+        reply = {"order_id": o["id"], "status": o["status"], "filled_shares": o["filled"],
+                 "avg_fill_price": o["value"] / o["filled"] if o["filled"] else 0.0}
+        if self.mode != "absent":
+            reply["coid"] = used            # the Web API adapter says it; the TWS one does not
+        return reply
 
     def get_orders(self):
         if self.rng.random() < self.p_list_fails:
@@ -305,7 +307,7 @@ class SimulatedDaysTests(unittest.TestCase):
         # The same days and the same broker, executions not given: the gap.
         runs = self.days("empty", behaved=True)
         apart = sum(f["ledger"] != f["broker"] for _, f in runs)
-        self.assertGreater(apart, DAYS // 10)
+        self.assertGreater(apart, DAYS // 4)
         self.assertEqual(sum(f["found"] for _, f in runs), 0)
 
     def test_nothing_is_booked_twice_sent_twice_or_sold_twice(self):
