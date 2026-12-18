@@ -455,11 +455,42 @@ class ReplacementUnderAReusedIdTests(_Case):
             self.assertEqual(self.tick(t, minute), [])
         self.assertEqual(len(b.placed), 2)
 
-    def test_a_replacement_without_an_answer_is_still_looked_for_by_that_id(self):
-        # The look of #74, unchanged: the replacement has no id of its own,
-        # and nothing was booked for the first order. Here the broker
-        # refused it as a twin: what stands under the id is the first
-        # order's fill, and the ledger ends with what the broker holds.
+    def test_a_replacement_that_got_no_answer_is_not_told_by_the_shared_id(self):
+        # It may be working. The first order's rows, taken for it, would end
+        # it as filled, and the next stop would put a SELL beside it. That
+        # holds with the order list readable (it should show a working
+        # order, but that is IBKR's word only) and with it unreadable.
+        for orders in ([], RuntimeError("503")):
+            with self.subTest(orders=orders):
+                b, t = self.replaced(OrderOutcomeUnknown("TimeoutError", coid=COID))
+                b.orders = orders
+                b.executions = [fill(100, 890.0, order_id="5")]      # the first order's
+                for minute in (3, 4):
+                    self.assertEqual(t.poll_pending_orders(at(minute)), [])
+                self.assertEqual(t.positions["7203.T"].shares, 200)
+                self.assertNotIn("[kabu-trader] Live SELL order found among the executions: "
+                                 "7203.T", self.subjects())
+
+    def test_that_replacement_ends_with_the_alert_to_look_at_the_position(self):
+        # The price of the rule above, if the replacement had filled unseen:
+        # nothing is booked, it is given up after its looks, and the next
+        # SELL finds nothing to sell. Nothing is sold twice.
+        b, t = self.replaced(OrderOutcomeUnknown("TimeoutError", coid=COID))
+        b.executions = [fill(100, 890.0, order_id="5", eid="a"),
+                        fill(100, 880.0, order_id="7", eid="b")]
+        b.positions = {}
+        for minute in (3, 4, 5):
+            self.assertEqual(self.tick(t, minute), [])
+        self.assertEqual(len(b.placed), 2)
+        self.assertEqual(t.positions["7203.T"].shares, 200)
+        self.assertIn("[kabu-trader] Live SELL blocked, not held at broker: 7203.T",
+                      self.subjects())
+
+    def test_a_replacement_the_broker_refused_as_a_twin_is_looked_for_by_that_id(self):
+        # The one case in which the rows under the shared id are known to
+        # be the first order's: there is no second order. Nothing of the
+        # first was booked, so its fill is booked now, and the ledger ends
+        # with what the broker holds.
         b, t = self.replaced(OrderOutcomeUnknown("known id", coid=COID, exists=True))
         order = t.pending_orders["7203.T"]
         self.assertEqual((order["order_id"], order["shares"], order["coid_shared"]),

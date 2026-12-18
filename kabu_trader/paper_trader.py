@@ -2492,10 +2492,10 @@ class PaperTrader:
         every session and carry the client order id.
 
         Rows are matched by the client order id alone, which is unique to
-        the order (and to the SELL sent again under it, which is only sent
-        while nothing of the first one has been booked). Fills are booked
-        cumulatively and never past the order's size; a row given twice
-        counts once.
+        the order, with one exception: the SELL sent again under it. That
+        one is looked for here only if the broker refused it as a twin
+        (see below). Fills are booked cumulatively and never past the
+        order's size; a row given twice counts once.
 
         A part-filled order is not followed by the order id its executions
         give. It is not in this session's order list, and for such an order
@@ -2505,7 +2505,14 @@ class PaperTrader:
         and no second order is sent for it (_resolve_unconfirmed).
         """
         side = order["side"]
-        state, rows = self._executed(ticker, order)
+        # A replacement sent under the client order id of the order it
+        # replaces (coid_shared) shares that id with it. Whose the rows
+        # under it are is known in one case only: the broker refused the
+        # replacement as a twin (`exists`), so there is no second order
+        # and the rows are the first one's, of which nothing was booked.
+        # Otherwise the replacement may be working, and the first order's
+        # rows would end it as filled.
+        state, rows = self._executed(ticker, order, shared_ok=bool(order.get("exists")))
         if state != "rows":
             return "part" if state == "none" and order["filled"] else state
         total = sum(shares for shares, _, _ in rows)
@@ -2573,7 +2580,8 @@ class PaperTrader:
         another (`coid_shared`, the SELL sent again after one that counted
         as not placed) is told by its order id only. The first order's rows
         stand under the same client order id, and taken for this one they
-        would end it as filled while it is still working.
+        would end it as filled while it is still working. An order of that
+        kind without an order id is then not told at all.
         """
         coid = order.get("coid") or ""
         if order.get("coid_shared") and not shared_ok:
