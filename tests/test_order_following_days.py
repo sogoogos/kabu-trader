@@ -10,16 +10,17 @@ have ended (seen on the live account, 2026-12-18).
 
 What must hold whatever happens: no fill is booked twice, no second order
 goes out beside one that is open, nothing is sold that the broker does not
-hold. And with a broker that answers every read, lets any order be followed
-by its id and shows its executions, the ledger ends every day with the
-broker's shares; without the executions it does not, which is the gap the
-lookup closes.
+hold.
 
-IBKR is not that broker in one respect: the status of an order that ended
-in another session reads "not found" (seen 2026-12-18). A working order
-that ends unseen across a restart of the session is therefore still not
-booked on some days. That gap is older than the lookup and not closed by
-it; test_nothing_is_booked_twice... runs on brokers of that kind too.
+And with a broker that answers every read and shows its executions, the
+ledger ends the day with the broker's shares (but for one case that is
+left to a person: see the test). That broker is IBKR as it was seen on
+2026-12-18: the order list does not show an order that ended
+in an earlier session, and the status of such an order reads "not found".
+Without the executions the ledger does not end right on a good part of the
+same days: an order whose reply was lost and that filled is never found
+(issue #73), and a working order that filled unseen across a restart of
+the session is never booked.
 
 No network. Seeded: the same days on every run.
 """
@@ -71,6 +72,7 @@ class Sim:
         self.session = 0
         self.n = 0
         self.twins = 0            # a second order arrived while one of the ticker was open
+        self.unanswered_again = 0 # a SELL sent again under a used client order id got no answer either
         self.oversold = 0         # a SELL for more than the broker held arrived
         self.list_has_coid = rng.random() < 0.7
         self.status_any_session = rng.random() < 0.6
@@ -82,11 +84,20 @@ class Sim:
         # or twice. (The live rows carry both ids, once: 2026-12-18.)
         self.rows_have_ids = rng.random() < 0.6
         self.rows_repeat = rng.random() < 0.25
+        # A row appears at once or two steps after its fill; a read of the
+        # executions may fail; a client order id may be used again once the
+        # order it belonged to has ended (IBKR: not known).
+        self.lag = rng.choice([0, 0, 2])
+        self.p_executions_fail = rng.choice([0.0, 0.0, 0.3])
+        self.reuse_ok = rng.random() < 0.5
+        self.own = random.Random(rng.random())    # for what only some versions ask
+        self.clock = 0
         if behaved:
-            # Every read answers, and an order of an earlier session can
-            # still be followed by its id (which IBKR does not do for an
-            # order that has ended: see the module docstring).
-            self.status_any_session, self.p_list_fails, self.p_status_fails = True, 0.0, 0.0
+            # Every read answers, and a fill is in the executions at once.
+            # As at IBKR, the status of an order that ended in an earlier
+            # session reads "not found".
+            self.status_any_session, self.p_list_fails, self.p_status_fails = False, 0.0, 0.0
+            self.lag, self.p_executions_fail = 0, 0.0
         if mode == "absent":
             self.get_executions = None
 
@@ -102,11 +113,12 @@ class Sim:
         self.pos[o["ticker"]] = self.pos.get(o["ticker"], 0) + sign * shares
         self.execs.append({"execution_id": "e%d" % (len(self.execs) + 1), "order_id": o["id"],
                            "coid": o["coid"], "side": o["side"], "shares": shares, "price": price,
-                           "time": "t%d" % (len(self.execs) + 1)})
+                           "time": "t%d" % (len(self.execs) + 1), "at": self.clock})
         if o["filled"] >= o["shares"]:
             o["status"] = "Filled"
 
     def advance(self):
+        self.clock += 1
         for o in self.orders.values():
             if o["status"] not in OPEN:
                 continue
@@ -134,12 +146,15 @@ class Sim:
         self.placed.append([ticker, side, int(shares), str(coid)])
         rng = self.rng
         used = coid or "kt-%d" % self.n
-        if coid and any(o["coid"] == coid for o in self.orders.values()):
+        if coid and any(o["coid"] == coid and (o["status"] in OPEN or not self.reuse_ok)
+                        for o in self.orders.values()):
             raise OrderOutcomeUnknown("order id %s is already known" % coid, coid=coid, exists=True)
         r = rng.random()
         if r < 0.07:
             raise RuntimeError("no trading permission")
         lost = rng.random() < self.p_lost_reply
+        if lost and coid:
+            self.unanswered_again += 1
         if lost and rng.random() < self.p_not_arrived:
             raise OrderOutcomeUnknown("TimeoutError: no reply", coid=used)
         if any(o["ticker"] == ticker and o["status"] in OPEN for o in self.orders.values()):
@@ -160,8 +175,11 @@ class Sim:
             self._fill(o, 100, 995.0)
         if lost:
             raise OrderOutcomeUnknown("TimeoutError: no reply", coid=used)
-        return {"order_id": o["id"], "status": o["status"], "filled_shares": o["filled"],
-                "avg_fill_price": o["value"] / o["filled"] if o["filled"] else 0.0}
+        reply = {"order_id": o["id"], "status": o["status"], "filled_shares": o["filled"],
+                 "avg_fill_price": o["value"] / o["filled"] if o["filled"] else 0.0}
+        if self.mode != "absent":
+            reply["coid"] = used            # the Web API adapter says it; the TWS one does not
+        return reply
 
     def get_orders(self):
         if self.rng.random() < self.p_list_fails:
@@ -204,7 +222,10 @@ class Sim:
     def get_executions(self, *a, **k):
         if self.mode != "shown":
             return []
-        rows = [dict(r) for r in self.execs]
+        if self.own.random() < self.p_executions_fail:
+            raise RuntimeError("executions: 503")
+        rows = [{k: v for k, v in r.items() if k != "at"} for r in self.execs
+                if r["at"] <= self.clock - self.lag]
         if not self.rows_have_ids:
             for r in rows:
                 r["execution_id"] = r["order_id"] = ""
@@ -269,13 +290,15 @@ def run_day(i, mode, behaved=False):
         "broker": {k: v for k, v in sim.pos.items() if v},
         "booked more than executed": sorted(k for k in booked if booked[k] > done[k]),
         "twins": sim.twins, "oversold": sim.oversold,
+        "unanswered again": sim.unanswered_again,
         "lost": sum("not confirmed" in s for s in subjects),
         "found": sum("found among the executions" in s for s in subjects),
         "by hand": sum("not held at broker" in s for s in subjects),
         "kind": {"status of an ended order readable later": sim.status_any_session,
                  "reads fail": bool(sim.p_list_fails or sim.p_status_fails),
                  "rows have ids": sim.rows_have_ids, "rows repeat": sim.rows_repeat,
-                 "days": days},
+                 "rows late or unreadable": bool(sim.lag or sim.p_executions_fail),
+                 "reused id accepted": sim.reuse_ok, "days": days},
     }
 
 
@@ -296,7 +319,19 @@ class SimulatedDaysTests(unittest.TestCase):
     def test_with_the_executions_the_ledger_ends_with_the_brokers_shares(self):
         runs = self.days("shown", behaved=True)
         apart = [i for i, (_, f) in enumerate(runs) if f["ledger"] != f["broker"]]
-        self.assertEqual(apart, [])
+        # One kind of day is left out on purpose: a SELL sent again under
+        # the client order id of the first one that got no answer either.
+        # Whose the executions under that id are cannot be told, so they
+        # are not booked; the ledger then keeps shares the broker has sold
+        # (the next stop finds nothing to sell and says so), never the
+        # other way round.
+        for i in apart:
+            facts = runs[i][1]
+            self.assertTrue(facts["unanswered again"], i)
+            for ticker in set(facts["ledger"]) | set(facts["broker"]):
+                self.assertGreaterEqual(facts["ledger"].get(ticker, 0),
+                                        facts["broker"].get(ticker, 0), (i, ticker))
+        self.assertLess(len(apart), DAYS // 20)
         # The days did contain what the lookup is for.
         self.assertGreater(sum(f["lost"] for _, f in runs), DAYS)
         self.assertGreater(sum(f["found"] for _, f in runs), DAYS // 5)
@@ -305,7 +340,7 @@ class SimulatedDaysTests(unittest.TestCase):
         # The same days and the same broker, executions not given: the gap.
         runs = self.days("empty", behaved=True)
         apart = sum(f["ledger"] != f["broker"] for _, f in runs)
-        self.assertGreater(apart, DAYS // 10)
+        self.assertGreater(apart, DAYS // 4)
         self.assertEqual(sum(f["found"] for _, f in runs), 0)
 
     def test_nothing_is_booked_twice_sent_twice_or_sold_twice(self):
