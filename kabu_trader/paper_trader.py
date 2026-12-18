@@ -2063,9 +2063,10 @@ class PaperTrader:
         A single failed status read never ends it.
         """
         changed = False
+        early: List[dict] = []           # booked from the broker's executions
         if not order.get("order_id"):
             if order.get("unconfirmed"):
-                if self._resolve_unconfirmed(ticker, order, timestamp):
+                if self._resolve_unconfirmed(ticker, order, timestamp, early):
                     return [], True      # not at the broker: no longer tracked
                 changed = True           # found, or one more look counted
             else:
@@ -2098,7 +2099,7 @@ class PaperTrader:
                                           status, label, timestamp)
             changed |= order["filled"] != before
 
-        booked = [trade] if trade else []
+        booked = early + ([trade] if trade else [])
         if order["filled"] >= order["shares"]:
             del self.pending_orders[ticker]
             return booked, True
@@ -2318,7 +2319,8 @@ class PaperTrader:
         self.pending_orders[ticker] = order
         self._save_soft()
 
-    def _resolve_unconfirmed(self, ticker: str, order: dict, timestamp: str) -> bool:
+    def _resolve_unconfirmed(self, ticker: str, order: dict, timestamp: str,
+                             booked: Optional[list] = None) -> bool:
         """One look for an order whose reply was lost. True when it has been
         dropped as not placed.
 
@@ -2328,6 +2330,12 @@ class PaperTrader:
         after unconfirmed_order_checks of them, each at least
         _UNCONFIRMED_LOOK_GAP_S after the one before, the order counts as
         not placed. A list that cannot be read counts as no look at all.
+
+        Before a look counts, the broker's executions are read: the order
+        list does not show every order that has filled, the executions do
+        (_book_from_executions). A fill found there is booked and its trade
+        appended to `booked`; the look then does not count, unless a part of
+        the order is still open and the rows gave no order id to follow.
 
         A SELL is then dropped and sent again by the next exit check, which
         reads the position uncached and re-uses the client order id (_sell):
@@ -2360,6 +2368,8 @@ class PaperTrader:
             return False
         if not self._look_counts(order, timestamp):
             return False
+        if self._book_from_executions(ticker, order, timestamp, booked):
+            return False
         order["absent_checks"] = order.get("absent_checks", 0) + 1
         need = self.unconfirmed_order_checks
         if order["absent_checks"] < need:
@@ -2391,6 +2401,98 @@ class PaperTrader:
             timestamp, subject=f"Live SELL was not placed, sending again: {ticker}",
             kind_subject=f"Live SELL was not placed, sending again: {ticker}")
         return True
+
+    def _book_from_executions(self, ticker: str, order: dict, timestamp: str,
+                              booked: Optional[list] = None) -> bool:
+        """Look for an order whose reply was lost among the broker's
+        executions, by its client order id, and book what they show filled.
+        True when that settles where the order is: it filled in full, or in
+        part under an order id that is now known (it is then followed like
+        any working order). False when the executions do not show it, could
+        not be read, show nothing an earlier look has not booked, or show
+        part of it without an order id: the look then counts as before.
+
+        The order list is not enough for this. It shows an order that has
+        ended only to the brokerage session that placed it: on the live
+        account, 2026-12-18, a session opened after an order had filled listed
+        no order at all. A market order has usually filled by the first
+        look, and the session is likely to have been started again when a
+        reply was lost. Such an order was then never found: a SELL ended in
+        an alert asking to remove the position by hand, and a BUY was
+        dropped at the end of the day as "probably not placed" while its
+        shares sat at the broker without a stop. The executions are shown to
+        every session and carry the client order id.
+
+        Rows are matched by the client order id alone, which is unique to
+        the order (and to the SELL sent again under it, which is sized by
+        what the broker still holds). Fills are booked cumulatively, so a
+        row seen twice is booked once, and never past the order's size.
+        """
+        coid = order.get("coid") or ""
+        read = getattr(self.live_broker, "get_executions", None)
+        if not coid or read is None:
+            return False
+        side = order["side"]
+        try:
+            rows, seen = [], set()
+            for r in read() or []:
+                if not isinstance(r, dict) or (r.get("coid") or "") != coid:
+                    continue
+                if (r.get("side") or side) != side:
+                    print(f"Live {side} {ticker}: an execution under its client "
+                          f"order id is a {r.get('side')}; not taken for it")
+                    continue
+                key = r.get("execution_id") or ""
+                if key and key in seen:
+                    continue
+                seen.add(key)
+                if int(r.get("shares") or 0) > 0:
+                    rows.append(r)
+            total = sum(int(r["shares"]) for r in rows)
+            priced = all(float(r.get("price") or 0) > 0 for r in rows)
+            value = sum(int(r["shares"]) * float(r.get("price") or 0) for r in rows)
+        except Exception as e:  # noqa: BLE001
+            print(f"Live {side} {ticker}: executions unavailable "
+                  f"({type(e).__name__}: {e})")
+            return False
+        if total <= 0:
+            return False
+        if total > order["shares"]:
+            print(f"Live {side} {ticker}: the executions show {total} shares "
+                  f"under its client order id, the order was for "
+                  f"{order['shares']}; booking {order['shares']}")
+        cum = min(total, order["shares"])
+        ids = {str(r.get("order_id") or "") for r in rows} - {""}
+        oid = ids.pop() if len(ids) == 1 else ""
+        label = f"Live {side} order {oid or '(no id)'} for {ticker}"
+        before = order["filled"]
+        trade = self._book_cumulative(ticker, order, cum, value / total if priced else 0.0,
+                                      "found among the executions", label, timestamp)
+        if order["filled"] == before:
+            return False        # nothing that an earlier look has not booked
+        if trade and booked is not None:
+            booked.append(trade)
+        full = order["filled"] >= order["shares"]
+        if oid:
+            order["order_id"] = oid
+        settled = full or bool(oid)
+        if settled:
+            for key in ("unconfirmed", "absent_checks", "looked_at", "absent_alerted"):
+                order.pop(key, None)
+        found = (f"The {side} for {ticker} whose reply was lost has "
+                 f"{'filled' if full else 'filled in part'}: the broker's "
+                 f"executions show {cum} of {order['shares']} share(s) under its "
+                 f"client order id (order {oid or 'id not given'}). "
+                 + ("Not booked: the ledger no longer holds the position." if trade is None
+                    else "Booked at the fill price." if priced
+                    else "Booked at the signal price: the executions gave none.")
+                 + ("" if full else
+                    f" The rest is followed as order {oid}." if oid else
+                    " The rest is still looked for in the broker's order list."))
+        print(found)
+        self._alert_live(f"Live {side} order found among the executions: {ticker}",
+                         found, echo=False)
+        return settled
 
     def _alert_if_unresolved(self, ticker: str, order: dict, timestamp: str) -> None:
         """One alert when an order whose reply was lost can still not be

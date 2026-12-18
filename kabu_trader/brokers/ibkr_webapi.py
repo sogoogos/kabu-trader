@@ -32,6 +32,7 @@ run once OAuth activation completes. Marked with `# VERIFY` where relevant.
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 from contextlib import contextmanager
@@ -46,6 +47,16 @@ _FLD_ASK = "86"
 _FLD_CLOSE = "7296"  # prior close  # VERIFY
 
 _TERMINAL_STATUSES = {"Filled", "Cancelled", "ApiCancelled", "Inactive", "Rejected"}
+
+# /iserver/account/trades answers the first call of a session with an empty
+# list: on the live account, 2026-12-18, a session opened afresh got no row
+# and, two seconds later, the day's fill. So an empty answer is asked for
+# once more. IBKR allows this endpoint one request per 5 s.
+_EXECUTIONS_RETRY_GAP_S = 5.5
+# The side of an execution row is one letter ("S" was seen); the longer
+# spellings are what other IBKR interfaces use.
+_EXECUTION_SIDES = {"B": "BUY", "BOT": "BUY", "BUY": "BUY",
+                    "S": "SELL", "SLD": "SELL", "SELL": "SELL"}
 # How long to wait for a dropped client's keep-alive thread to end. The stop
 # request itself is immediate; the thread ends at once unless it is in the
 # middle of a request, and then as soon as that request returns.
@@ -117,6 +128,16 @@ def _sent_once(client):
     finally:
         if switch:
             client._max_retries = saved
+
+
+def _number(value) -> float:
+    """A number the broker gave as a number or as text ("1,234.5"); 0.0
+    for anything that cannot be read."""
+    try:
+        number = float(str(value).replace(",", "").strip())
+    except (TypeError, ValueError):
+        return 0.0
+    return number if math.isfinite(number) else 0.0
 
 
 def _parse_fill(sd: dict) -> tuple[int, float]:
@@ -727,6 +748,58 @@ class IBKRWebAPIBroker:
                 "filled": filled,
                 "remaining": max(total - filled, 0),
                 "avg_fill_price": float(o.get("avgPrice") or o.get("average_price") or 0) or 0.0,
+            })
+        return out
+
+    def get_executions(self, days: int = 7) -> list[dict]:
+        """The account's executions (fills) of the last `days` days, today
+        included; IBKR keeps seven. Each as
+            {execution_id, order_id, coid, side, shares, price, time}
+        with side "BUY" / "SELL" ("" when the row's side is not one we
+        know) and coid the client order id the order was sent under.
+
+        This is how an order can be recognised after its reply was lost and
+        it has filled. The order list (get_orders) shows an order that has
+        ended only to the brokerage session that placed it: on the live
+        account, 2026-12-18, a session opened after an order had filled listed
+        no order at all, while these rows showed the fill, with the client
+        order id under `order_ref`, the order id, size, price and side.
+
+        Raises on transport errors and on a reply that is not a list.
+        """
+        client = self._ensure()
+        # An /iserver endpoint: it needs the brokerage session.
+        self._ensure_brokerage_session(client)
+        span = str(max(1, min(int(days), 7)))
+
+        def _fetch():
+            with self._lock:
+                res = client.trades(days=span, account_id=self.account_id)
+            data = res.data if hasattr(res, "data") else res
+            if not isinstance(data, list):
+                raise RuntimeError(
+                    f"the executions reply is not a list ({type(data).__name__})")
+            return data
+
+        rows = _fetch()
+        if not rows:
+            # The first call of a session answers empty (see
+            # _EXECUTIONS_RETRY_GAP_S): "no executions" needs a second one.
+            time.sleep(_EXECUTIONS_RETRY_GAP_S)
+            rows = _fetch()
+        out = []
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            out.append({
+                "execution_id": str(r.get("execution_id") or ""),
+                "order_id": str(r.get("order_id") or ""),
+                "coid": str(r.get("order_ref") or ""),
+                "side": _EXECUTION_SIDES.get(str(r.get("side") or "").strip().upper(), ""),
+                # The side says which way; the size is a count of shares.
+                "shares": abs(int(_number(r.get("size")))),
+                "price": _number(r.get("price")),
+                "time": str(r.get("trade_time") or ""),
             })
         return out
 
