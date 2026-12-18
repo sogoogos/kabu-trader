@@ -30,7 +30,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from kabu_trader.brokers import ibkr_webapi
+from kabu_trader.brokers import OrderOutcomeUnknown, ibkr_webapi
 from kabu_trader.paper_trader import PaperTrader, Position
 
 CFG = {"initial_capital": 1000000, "commission_rate": 0.00088, "commission_min": 88,
@@ -85,6 +85,8 @@ class Broker:
         reply = self.place
         if isinstance(reply, list):
             reply = reply.pop(0) if len(reply) > 1 else reply[0]
+        if isinstance(reply, Exception):
+            raise reply
         return dict(reply)
 
     def get_order_status(self, order_id):
@@ -386,6 +388,118 @@ class PartFilledUnseenTests(_Case):
         self.assertEqual(t.positions["7203.T"].shares, 200)
 
 
+class ReplacementUnderAReusedIdTests(_Case):
+    """A SELL that counted as not placed is sent again under the client
+    order id of the first one. If the first one was there after all, its
+    executions stand under that id too. They must not be taken for the
+    replacement: it would count as filled while it is still working, and
+    the next stop would put a second SELL beside it."""
+
+    B7 = {"order_id": "7", "status": "Submitted", "filled_shares": 0, "avg_fill_price": 0.0,
+          "coid": COID}
+
+    def replaced(self, second):
+        """SELL A for 200: reply lost, it sold 100 unseen and its rest
+        ended; nothing showed at the looks, so it was given up. `second` is
+        the broker's reply to the replacement B for the 100 still held."""
+        b = Broker(place=[OrderOutcomeUnknown("TimeoutError", coid=COID), second])
+        t = self.trader(b, shares=200)
+        self.stop(t, 0)
+        b.positions = {"7203.T": 100}
+        self.tick(t, 1)
+        self.tick(t, 2)                                      # given up; B goes out
+        self.assertEqual([(o["shares"], o.get("coid")) for o in b.placed],
+                         [(200, None), (100, COID)])
+        return b, t
+
+    def test_the_first_orders_rows_are_not_taken_for_a_replacement_still_working(self):
+        b, t = self.replaced(dict(self.B7))
+        order = t.pending_orders["7203.T"]
+        self.assertEqual((order["order_id"], order["coid"], order["coid_shared"]),
+                         ("7", COID, True))
+        b.executions = [fill(100, 890.0, order_id="5")]      # the first order's, seen now
+        for minute in (3, 4, 5, 30):                         # B's status: not found
+            self.assertEqual(self.tick(t, minute), [])
+        self.assertEqual(t.pending_orders["7203.T"]["filled"], 0)
+        self.assertEqual(len(b.placed), 2)                   # no third SELL beside B
+
+    def test_its_own_rows_are_booked(self):
+        b, t = self.replaced(dict(self.B7))
+        b.executions = [fill(100, 890.0, order_id="5", eid="a"),
+                        fill(100, 880.0, order_id="7", eid="b")]
+        b.positions = {}
+        trades = self.tick(t, 3)
+        self.assertEqual([(x["action"], x["shares"], x["price"]) for x in trades],
+                         [("SELL", 100, 880.0)])
+        self.assertEqual(t.pending_orders, {})
+        self.assertEqual(self.subjects().count(
+            "[kabu-trader] Live SELL executions exceed the order: 7203.T"), 0)
+
+    def test_rows_without_an_order_id_are_not_taken_for_it_either(self):
+        b, t = self.replaced(dict(self.B7))
+        b.executions = [fill(100, 890.0, order_id="")]       # whose, nobody can say
+        self.assertEqual(self.tick(t, 3), [])
+        self.assertEqual(t.pending_orders["7203.T"]["filled"], 0)
+
+    def test_a_replacement_found_in_the_list_keeps_the_mark(self):
+        b, t = self.replaced(OrderOutcomeUnknown("TimeoutError", coid=COID))
+        order = t.pending_orders["7203.T"]
+        self.assertEqual((order["order_id"], order["coid_shared"]), ("", True))
+        b.orders = [{"order_id": "7", "coid": COID, "ticker": "7203.T", "side": "SELL",
+                     "status": "Submitted", "shares": 100}]
+        t.poll_pending_orders(at(3))
+        self.assertEqual(t.pending_orders["7203.T"]["order_id"], "7")
+        b.orders = []                                        # a new session
+        b.executions = [fill(100, 890.0, order_id="5")]
+        for minute in (4, 5, 6):
+            self.assertEqual(self.tick(t, minute), [])
+        self.assertEqual(len(b.placed), 2)
+
+    def test_a_replacement_without_an_answer_is_still_looked_for_by_that_id(self):
+        # The look of #74, unchanged: the replacement has no id of its own,
+        # and nothing was booked for the first order. Here the broker
+        # refused it as a twin: what stands under the id is the first
+        # order's fill, and the ledger ends with what the broker holds.
+        b, t = self.replaced(OrderOutcomeUnknown("known id", coid=COID, exists=True))
+        order = t.pending_orders["7203.T"]
+        self.assertEqual((order["order_id"], order["shares"], order["coid_shared"]),
+                         ("", 100, True))
+        b.executions = [fill(100, 890.0, order_id="5")]
+        trades = t.poll_pending_orders(at(3))
+        self.assertEqual([(x["action"], x["shares"], x["price"]) for x in trades],
+                         [("SELL", 100, 890.0)])
+        self.assertEqual((t.positions["7203.T"].shares, t.pending_orders), (100, {}))
+
+    def test_an_ordinary_order_is_not_marked(self):
+        b, t = self.working_sell()
+        self.assertNotIn("coid_shared", t.pending_orders["7203.T"])
+
+
+class RowsWithoutAnOrderIdTests(_Case):
+    def test_they_count_with_the_rows_under_the_order_id(self):
+        b, t = self.working_sell(shares=300, executions=[
+            fill(100, 890.0, order_id="5", eid="a"), fill(100, 880.0, order_id="", eid="b"),
+            fill(100, 870.0, order_id="6", eid="c")])            # another order of ours
+        trades = t.poll_pending_orders(at(1))
+        self.assertEqual([x["shares"] for x in trades], [200])
+        self.assertAlmostEqual(trades[0]["price"], 885.0)
+
+    def test_an_order_accepted_without_an_id_is_told_by_its_client_order_id(self):
+        b = Broker(place={"order_id": "", "status": "Submitted", "filled_shares": 0,
+                          "avg_fill_price": 0.0, "coid": COID},
+                   executions=[fill(100, 890.0, order_id="9")])
+        t = self.trader(b)
+        self.stop(t, 0)
+        order = t.pending_orders["7203.T"]
+        self.assertEqual((order["order_id"], order["coid"], "unconfirmed" in order),
+                         ("", COID, False))
+        b.positions = {}
+        trades = self.tick(t, 1)
+        self.assertEqual([(x["action"], x["shares"], x["price"]) for x in trades],
+                         [("SELL", 100, 890.0)])
+        self.assertEqual(t.pending_orders, {})
+
+
 # ---------------------------------------------------------------------------- BUY
 
 class BuyThatFilledUnseenTests(_Case):
@@ -504,7 +618,6 @@ class GivenUpTheNextDayTests(_Case):
         self.assertEqual(self.subjects(), [])
 
     def test_an_order_whose_reply_was_lost_gets_the_same_last_look(self):
-        from kabu_trader.brokers import OrderOutcomeUnknown
         b = Broker()
         b.place_order = mock.Mock(side_effect=OrderOutcomeUnknown("TimeoutError", coid=COID))
         t = self.trader(b)

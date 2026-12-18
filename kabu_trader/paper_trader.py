@@ -1692,6 +1692,10 @@ class PaperTrader:
             # if that one is at the broker after all, the broker refuses a
             # second order with its id instead of working both.
             again = {"coid": resend["coid"]} if resend and resend.get("coid") else {}
+            # What the tracked order keeps. Under a reused client order id
+            # its executions cannot be told from the first order's by that
+            # id (_book_unseen_fills).
+            kept = {"reason": reason, "coid_shared": True} if again else {"reason": reason}
             try:
                 order_result = self.live_broker.place_order(
                     ticker=ticker, side="SELL", shares=qty, order_type="MKT",
@@ -1702,7 +1706,7 @@ class PaperTrader:
                 # Not "not sent": the order may be at the broker, and sending
                 # it again on the next check put a second SELL beside it.
                 self._track_unconfirmed(
-                    "SELL", ticker, qty, price, e, timestamp, {"reason": reason})
+                    "SELL", ticker, qty, price, e, timestamp, kept)
                 if resend and getattr(e, "exists", False):
                     # The broker refused a second order under the id of the
                     # one this replaces: that one is there, whatever its
@@ -1736,16 +1740,14 @@ class PaperTrader:
                 self._replacement_refused(resend)
                 status = order_result.get("status")
                 self._apply_live_order_result(
-                    "SELL", ticker, qty, price, order_result, timestamp,
-                    {"reason": reason})
+                    "SELL", ticker, qty, price, order_result, timestamp, kept)
                 self._alert_sell_failure(
                     ticker, reason, "order",
                     f"the broker answered status={status}", timestamp)
                 return None
             self._resend.pop(ticker, None)       # the broker took this one
             return self._apply_live_order_result(
-                "SELL", ticker, qty, price, order_result, timestamp,
-                {"reason": reason})
+                "SELL", ticker, qty, price, order_result, timestamp, kept)
 
         return self._book_sell(ticker, price, pos.shares, reason, timestamp,
                                self._commission(price * pos.shares))
@@ -2109,9 +2111,11 @@ class PaperTrader:
             trade = self._book_cumulative(ticker, order, cum, avg,
                                           status, label, timestamp)
             changed |= order["filled"] != before
-        elif order.get("order_id") and self._executions_due(ticker, order, timestamp):
-            # The status cannot be read. If the order has filled, the
-            # executions show it, whichever session it ended in.
+        elif not order.get("unconfirmed") and self._executions_due(ticker, order, timestamp):
+            # The status cannot be read (or the order has no id to ask by).
+            # If it has filled, the executions show it, whichever session
+            # it ended in. An order whose reply was lost has had its own
+            # look above (_resolve_unconfirmed).
             before = order["filled"]
             trade = self._book_unseen_fills(ticker, order, label, err, timestamp)
             changed |= order["filled"] != before
@@ -2546,7 +2550,7 @@ class PaperTrader:
                          found, echo=False)
         return "done" if full else "part"
 
-    def _executed(self, ticker: str, order: dict):
+    def _executed(self, ticker: str, order: dict, shared_ok: bool = True):
         """The rows of the broker's executions that belong to `order`, each
         as (shares, price, order id). Returns (state, rows):
 
@@ -2560,10 +2564,20 @@ class PaperTrader:
         order has none, by its client order id. The first is exact. The
         second is what the broker was seen to keep (2026-12-18: `order_ref`
         on the execution row is the id the order was sent under), and it is
-        all there is for an order whose reply was lost. Rows of the other
-        side are not taken, and a row given twice counts once.
+        all there is for an order whose reply was lost. Rows of the order
+        that carry no order id are told by the client order id as well.
+        Rows of the other side are not taken, and a row given twice counts
+        once.
+
+        `shared_ok=False`: an order sent under the client order id of
+        another (`coid_shared`, the SELL sent again after one that counted
+        as not placed) is told by its order id only. The first order's rows
+        stand under the same client order id, and taken for this one they
+        would end it as filled while it is still working.
         """
         coid = order.get("coid") or ""
+        if order.get("coid_shared") and not shared_ok:
+            coid = ""
         oid = str(order.get("order_id") or "")
         read = getattr(self.live_broker, "get_executions", None)
         if not (coid or oid) or read is None:
@@ -2600,7 +2614,7 @@ class PaperTrader:
             print(f"Live {side} {ticker}: executions unavailable "
                   f"({type(e).__name__}: {e})")
             return "unread", []
-        rows = by_id or by_coid
+        rows = by_id + [r for r in by_coid if not r[2]] if by_id else by_coid
         return ("rows" if rows else "none"), rows
 
     def _book_unseen_fills(self, ticker: str, order: dict, label: str, err,
@@ -2619,8 +2633,11 @@ class PaperTrader:
         Only fills are taken from them. Whether an order that is not
         filled in full has ended is not decided here: it stays tracked as
         before, and no order is sent because of what this found.
+
+        An order sent under the client order id of another one is told by
+        its order id alone (see _executed).
         """
-        state, rows = self._executed(ticker, order)
+        state, rows = self._executed(ticker, order, shared_ok=False)
         if state != "rows":
             return None
         total = sum(shares for shares, _, _ in rows)

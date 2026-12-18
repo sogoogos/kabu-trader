@@ -82,10 +82,20 @@ class Sim:
         # or twice. (The live rows carry both ids, once: 2026-12-18.)
         self.rows_have_ids = rng.random() < 0.6
         self.rows_repeat = rng.random() < 0.25
+        # A row appears at once or two steps after its fill; a read of the
+        # executions may fail; a client order id may be used again once the
+        # order it belonged to has ended (IBKR: not known).
+        self.lag = rng.choice([0, 0, 2])
+        self.p_executions_fail = rng.choice([0.0, 0.0, 0.3])
+        self.reuse_ok = rng.random() < 0.5
+        self.own = random.Random(rng.random())    # for what only some versions ask
+        self.clock = 0
         if behaved:
-            # Every read answers. As at IBKR, the status of an order that
-            # ended in an earlier session reads "not found".
+            # Every read answers, and a fill is in the executions at once.
+            # As at IBKR, the status of an order that ended in an earlier
+            # session reads "not found".
             self.status_any_session, self.p_list_fails, self.p_status_fails = False, 0.0, 0.0
+            self.lag, self.p_executions_fail = 0, 0.0
         if mode == "absent":
             self.get_executions = None
 
@@ -101,11 +111,12 @@ class Sim:
         self.pos[o["ticker"]] = self.pos.get(o["ticker"], 0) + sign * shares
         self.execs.append({"execution_id": "e%d" % (len(self.execs) + 1), "order_id": o["id"],
                            "coid": o["coid"], "side": o["side"], "shares": shares, "price": price,
-                           "time": "t%d" % (len(self.execs) + 1)})
+                           "time": "t%d" % (len(self.execs) + 1), "at": self.clock})
         if o["filled"] >= o["shares"]:
             o["status"] = "Filled"
 
     def advance(self):
+        self.clock += 1
         for o in self.orders.values():
             if o["status"] not in OPEN:
                 continue
@@ -133,7 +144,8 @@ class Sim:
         self.placed.append([ticker, side, int(shares), str(coid)])
         rng = self.rng
         used = coid or "kt-%d" % self.n
-        if coid and any(o["coid"] == coid for o in self.orders.values()):
+        if coid and any(o["coid"] == coid and (o["status"] in OPEN or not self.reuse_ok)
+                        for o in self.orders.values()):
             raise OrderOutcomeUnknown("order id %s is already known" % coid, coid=coid, exists=True)
         r = rng.random()
         if r < 0.07:
@@ -206,7 +218,10 @@ class Sim:
     def get_executions(self, *a, **k):
         if self.mode != "shown":
             return []
-        rows = [dict(r) for r in self.execs]
+        if self.own.random() < self.p_executions_fail:
+            raise RuntimeError("executions: 503")
+        rows = [{k: v for k, v in r.items() if k != "at"} for r in self.execs
+                if r["at"] <= self.clock - self.lag]
         if not self.rows_have_ids:
             for r in rows:
                 r["execution_id"] = r["order_id"] = ""
@@ -277,7 +292,8 @@ def run_day(i, mode, behaved=False):
         "kind": {"status of an ended order readable later": sim.status_any_session,
                  "reads fail": bool(sim.p_list_fails or sim.p_status_fails),
                  "rows have ids": sim.rows_have_ids, "rows repeat": sim.rows_repeat,
-                 "days": days},
+                 "rows late or unreadable": bool(sim.lag or sim.p_executions_fail),
+                 "reused id accepted": sim.reuse_ok, "days": days},
     }
 
 
