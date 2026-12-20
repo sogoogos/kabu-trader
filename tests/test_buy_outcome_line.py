@@ -162,16 +162,15 @@ class PaperOutcomeTests(_Case):
         self.assertEqual(list(t.positions), ["6758.T"])
         self.assertEqual(t.buy_outcome, "bought")
 
-    def test_rotation_whose_buy_is_refused_keeps_the_code_of_the_refusal(self):
-        # The loser is sold first; the newcomer's lot then costs more than the
-        # cash. The outcome is the one _buy gave, not "no free slot".
+    def test_rotation_whose_buy_would_be_refused_keeps_the_loser_and_the_code(self):
+        # The newcomer's lot costs more than the cash would be after the
+        # sale. The loser used to be sold first and the BUY refused then;
+        # now nothing is sold. The outcome is the reason, not "no free slot".
         t = self.trader(max_positions=1, rotation_enabled=True)
         t.positions["7203.T"] = held("7203.T")
         t.cash = 0.0
-        self.assertIsNone(self.signal(t, kind="STRONG_BUY", score=8,
-                                      prices={"6758.T": 1000.0, "7203.T": 900.0}))
-        self.assertEqual(t.buy_outcome, "cash")
-        self.assertEqual(t.positions, {})
+        self.not_bought(t, "cash", kind="STRONG_BUY", score=8,
+                        prices={"6758.T": 1000.0, "7203.T": 900.0})
 
     def test_rotation_refused_for_the_position_cap_keeps_the_loser(self):
         t = self.trader(max_positions=1, rotation_enabled=True, max_position_pct=0.25)
@@ -351,7 +350,33 @@ class EveryPathHasACodeTests(unittest.TestCase):
                         returns += 1
                         self.assertTrue(i > 0 and self._sets_outcome(block[i - 1]),
                                         f"return at line {stmt.lineno} of _buy sets no outcome")
-        self.assertGreaterEqual(returns, 14)
+        self.assertGreaterEqual(returns, 10)
+
+    @staticmethod
+    def _returned_codes(function):
+        """(the string constants a function returns, its other returns)."""
+        tree = ast.parse(textwrap.dedent(inspect.getsource(function)))
+        codes, other = [], []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Return):
+                value = node.value
+                if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                    codes.append(value.value)
+                else:
+                    other.append(value)
+        return codes, other
+
+    def test_every_refusal_of_the_plan_is_a_code(self):
+        # _buy_plan answers with a plan or with the code of a refusal; _buy
+        # stores that code. A refusal added without a code cannot be told
+        # from a plan.
+        codes, other = self._returned_codes(PaperTrader._buy_plan)
+        self.assertEqual(set(codes) - set(CODES), set())
+        self.assertEqual(sorted(set(codes)),
+                         ["cash", "cash_buffer", "cooldown", "position_cap", "refused_today"])
+        # One other return: the plan itself, three values.
+        self.assertEqual([isinstance(v, ast.Tuple) and len(v.elts) for v in other], [3])
+        self.assertNotIn("buy_outcome", inspect.getsource(PaperTrader._buy_plan).split('"""')[2])
 
     def test_the_ledger_sets_known_codes_and_every_one_of_its_own(self):
         tree = ast.parse(inspect.getsource(ledger_module))
@@ -360,6 +385,10 @@ class EveryPathHasACodeTests(unittest.TestCase):
             if self._sets_outcome(node):
                 seen |= {c.value for c in ast.walk(node.value)
                          if isinstance(c, ast.Constant) and isinstance(c.value, str)}
+        # The refusals of _buy_plan reach buy_outcome through _buy and
+        # through a rotation that is not started.
+        for function in (PaperTrader._buy_plan, PaperTrader._buy_refusal_after_sale):
+            seen |= set(self._returned_codes(function)[0])
         self.assertEqual(seen - set(CODES), set())
         self.assertEqual(set(CODES) - MONITOR_ONLY - seen, set())
 

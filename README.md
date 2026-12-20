@@ -402,6 +402,23 @@ front:
 | `not sent` | The market closed or the lunch break began before the order went out, or the broker is read-only. |
 | `other` | An outcome this version of the monitor does not know. It should not occur. |
 
+A rotation (`rotation_enabled`: a `STRONG_BUY` arrives while every slot is
+taken, and a losing position is sold to make room) is started only when the
+newcomer could be bought once the loser is sold. The checks above run before
+the sale, on the cash as it will be after it. If one of them would turn the
+BUY down, nothing is sold, the log says so, and the signal counts under that
+outcome:
+
+```text
+Rotation 7203.T -> 6758.T not started: the BUY would be turned down after the sale (not enough cash)
+```
+
+On the paper ledger a sale is therefore always followed by its BUY. Live, two
+things are not known beforehand: the price the SELL fills at, and whether the
+broker takes the BUY. A sale that was not followed by a BUY is announced like
+any other trade, marked `(rotated out)`, and so is the sale of a rotation that
+went through.
+
 Where a 100-share lot is large against the capital, `over the position cap`
 and `not enough cash` can rule out most of a watchlist: a day of BUY signals
 and no order is then a matter of sizing, not of signals.
@@ -422,7 +439,7 @@ and no order is then a matter of sizing, not of signals.
 | `trailing_stop_activate_pct` | 0.05 | Trailing stop arms after +5% gain |
 | `trailing_stop_distance_pct` | 0.03 | Exits if price drops 3% below the high-water mark |
 | `max_hold_days` | 30 | Force-close positions held longer than N days (`0` to disable) |
-| `rotation_enabled` | `true` | When portfolio is full, swap losing positions for stronger STRONG_BUY signals |
+| `rotation_enabled` | `true` | When portfolio is full, swap losing positions for stronger STRONG_BUY signals. Nothing is sold unless the newcomer could be bought after the sale |
 | `rotation_max_pnl_pct` | -0.02 | Only rotate positions losing more than 2% (avoids churn) |
 | `rotation_min_hold_hours` | 24 | New positions are protected from rotation for 24h |
 | `reentry_cooldown_days` | 1 | Don't re-buy a ticker for N days after exit (prevents take-profit / stop-loss re-entry churn) |

@@ -1475,6 +1475,24 @@ class Monitor:
         lunch = self._is_lunch_break()
         if lunch and any(a["signal"] in ("STRONG_BUY", "BUY") for a in self.alerts):
             self.console.print("[dim]Lunch break — new BUYs deferred to the afternoon session[/dim]")
+        def announce_sell(action, ticker, name, price, note=""):
+            pnl = action["pnl"]
+            color = "green" if pnl > 0 else "red"
+            self.console.print(
+                f"[bold {color}]{self._mode_label.upper()} SELL: {name} ({ticker}) "
+                f"@ {sym}{price:,.2f} | P&L: {sym}{pnl:+,.2f} "
+                f"({action['pnl_pct']:+.1f}%){note}[/bold {color}]"
+            )
+            if self.config.get("line", {}).get("notify_paper_trades", True):
+                self._notify(
+                    (f"[kabu-trader {self.market_name}] {self._mode_label} SELL "
+                     f"{name} ({ticker}) {action['pnl_pct']:+.1f}%"),
+                    (f"📋 [{self.market_name}] {self._mode_label} SELL [{self._mode_tag}]{note}\n"
+                     f"{'🟢' if pnl > 0 else '🔴'} {name} ({ticker})\n"
+                     f"💰 @ {sym}{price:,.2f}\n"
+                     f"📊 P&L: {sym}{pnl:+,.2f} ({action['pnl_pct']:+.1f}%)"),
+                )
+
         # What became of each BUY signal, for one line after the loop: most
         # of the ways a BUY is not bought print nothing of their own.
         buy_outcomes: Counter = Counter()
@@ -1500,6 +1518,16 @@ class Monitor:
             if is_buy:
                 _count_buy_outcome(buy_outcomes, self.paper_trader, action)
 
+            # A rotation sold a position to make room for this BUY. The
+            # ledger returns the BUY alone (or nothing, when the SELL was
+            # booked and the BUY did not follow), so the sale used to go
+            # unannounced.
+            sold = getattr(self.paper_trader, "rotated_out", None)
+            if isinstance(sold, dict) and sold.get("action") == "SELL":
+                announce_sell(sold, sold["ticker"],
+                              self.names.get(sold["ticker"], sold["ticker"]),
+                              sold["price"], note=" (rotated out)")
+
             if action:
                 # Per-trade LINE notifications can be muted to conserve LINE
                 # quota (free tier is 500 msgs/month). Daily summary + STRONG
@@ -1520,22 +1548,7 @@ class Monitor:
                              f"📊 Signal score: {action['score']:+d}"),
                         )
                 elif action["action"] == "SELL":
-                    pnl = action["pnl"]
-                    color = "green" if pnl > 0 else "red"
-                    self.console.print(
-                        f"[bold {color}]{self._mode_label.upper()} SELL: {name} ({ticker}) "
-                        f"@ {sym}{price:,.2f} | P&L: {sym}{pnl:+,.2f} "
-                        f"({action['pnl_pct']:+.1f}%)[/bold {color}]"
-                    )
-                    if notify_trades:
-                        self._notify(
-                            (f"[kabu-trader {self.market_name}] {self._mode_label} SELL "
-                             f"{name} ({ticker}) {action['pnl_pct']:+.1f}%"),
-                            (f"📋 [{self.market_name}] {self._mode_label} SELL [{self._mode_tag}]\n"
-                             f"{'🟢' if pnl > 0 else '🔴'} {name} ({ticker})\n"
-                             f"💰 @ {sym}{price:,.2f}\n"
-                             f"📊 P&L: {sym}{pnl:+,.2f} ({action['pnl_pct']:+.1f}%)"),
-                        )
+                    announce_sell(action, ticker, name, price)
 
         try:
             line = _buy_outcome_line(buy_outcomes)
