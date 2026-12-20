@@ -474,15 +474,34 @@ class CycleLineTests(_Case):
         self.assertEqual(second, ["BUY signals: 2 (already held 1, no free slot 1)"])
 
     def test_the_counts_add_up_to_the_buy_signals(self):
-        t = self.trader(max_positions=2, max_position_pct=0.25, reentry_cooldown_days=30)
-        t.positions["3333.T"] = held("3333.T")
-        t.last_exit["7777.T"] = "2026-12-09 10:00:00"
         alerts = [("1111.T", "BUY"), ("3333.T", "BUY"), ("5555.T", "BUY"), ("7777.T", "BUY"),
                   ("8888.T", "BUY"), ("9999.T", "STRONG_BUY")]
-        lines, _ = cycle(t, alerts, {"1111.T": 3000.0, "3333.T": 1000.0, "7777.T": 1000.0,
-                                     "8888.T": 1000.0, "9999.T": 1000.0})
+        prices = {"1111.T": 3000.0, "3333.T": 1000.0, "7777.T": 1000.0,
+                  "8888.T": 1000.0, "9999.T": 1000.0}
+
+        def ledger(slots):
+            t = self.trader(max_positions=slots, max_position_pct=0.25, reentry_cooldown_days=30)
+            t.positions["3333.T"] = held("3333.T")
+            t.last_exit["7777.T"] = "2026-12-09 10:00:00"
+            return t
+
+        # A slot for every name that can be bought: each of the others is
+        # turned down for its own reason. (The BUYs are taken by score and,
+        # at the same score, in an order that changes by day, so a ledger
+        # that runs out of slots half-way would count differently by day.)
+        t = ledger(4)
+        lines, _ = cycle(t, alerts, prices)
+        self.assertEqual(lines, ["BUY signals: 6 (bought 2, no price 1, already held 1, "
+                                 "re-entry cooldown 1, over the position cap 1)"])
+        self.assertEqual(sorted(t.positions), ["3333.T", "8888.T", "9999.T"])
+
+        # One free slot: it goes to the STRONG_BUY, though it is last in the
+        # list, and the slot check comes before every other reason.
+        t = ledger(2)
+        lines, _ = cycle(t, alerts, prices)
         self.assertEqual(lines, ["BUY signals: 6 (bought 1, no price 1, already held 1, "
-                                 "no free slot 1, re-entry cooldown 1, over the position cap 1)"])
+                                 "no free slot 3)"])
+        self.assertEqual(sorted(t.positions), ["3333.T", "9999.T"])
 
 
 class LineNeverCostsACycleTests(_Case):

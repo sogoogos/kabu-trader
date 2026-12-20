@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import time
 import json
 import traceback
@@ -87,6 +88,40 @@ def _buy_outcome_line(outcomes: Counter) -> Optional[str]:
         return f"BUY signals: {total} ({', '.join(parts)})"
     except Exception:  # noqa: BLE001 - best effort
         return None
+
+
+def _trade_order(alerts: list, day: str) -> list:
+    """The order in which the trade step takes a cycle's alerts: everything
+    that is not a BUY first (the SELLs, in the order they came), then the
+    BUYs from the highest score down.
+
+    The alerts come in watchlist order, and the BUYs used to be taken in
+    that order as well: with one free slot and several BUY signals, the name
+    that stands first in the config was bought, whatever its score. TSE
+    codes are grouped by industry, so the low codes took most of the slots.
+
+    The SELLs go first so that the slot and the cash of a position sold on
+    its signal are there for the best BUY of the same cycle, and so that a
+    STRONG_BUY does not rotate a loser out just before a SELL signal would
+    have freed a slot anyway.
+
+    BUYs with the same score (scores are whole numbers, so that is common)
+    are ordered by a hash of the day and the ticker: no name is favoured
+    over time, and the order is the same in every cycle of a day and after
+    a restart. Never raises: if the alerts are not what is expected they
+    are returned as they came.
+    """
+    try:
+        buys = [a for a in alerts if a["signal"] in ("STRONG_BUY", "BUY")]
+        rest = [a for a in alerts if a["signal"] not in ("STRONG_BUY", "BUY")]
+
+        def rank(alert):
+            mix = hashlib.sha256(f"{day}:{alert['ticker']}".encode()).hexdigest()
+            return (-float(alert["score"]), mix)
+
+        return rest + sorted(buys, key=rank)
+    except Exception:  # noqa: BLE001 - the order must not cost the trade step
+        return list(alerts)
 
 
 class Monitor:
@@ -1496,7 +1531,8 @@ class Monitor:
         # What became of each BUY signal, for one line after the loop: most
         # of the ways a BUY is not bought print nothing of their own.
         buy_outcomes: Counter = Counter()
-        for alert in self.alerts:
+        # SELLs first, then the BUYs by score (see _trade_order).
+        for alert in _trade_order(self.alerts, now_str[:10]):
             ticker = alert["ticker"]
             is_buy = alert["signal"] in ("STRONG_BUY", "BUY")
             if lunch and is_buy:
