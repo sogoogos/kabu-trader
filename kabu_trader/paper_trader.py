@@ -615,15 +615,18 @@ class PaperTrader:
         """
         return getattr(self.live_broker, "readonly", False) is True
 
-    def _order_blocked(self, side: str, ticker: str) -> bool:
-        """True (and log why) if the order must not be sent now."""
+    def _order_blocked(self, side: str, ticker: str, asking: bool = False) -> bool:
+        """True (and log why) if the order must not be sent now. `asking`:
+        no order is being tried (a rotation asks before it sells), and the
+        line says so."""
+        verb = "would not be sent" if asking else "not sent"
         # A read-only broker is a configured state, not a failure. Skip here
         # with a log line: sending the order into the adapter's refusal would
         # raise an order-failure alert on every attempt, and a due stop is
         # retried on every fast-stop tick. The monitor announces read-only
         # mode once at start.
         if self.broker_readonly:
-            print(f"Live {side} {ticker} not sent: broker.readonly is true")
+            print(f"Live {side} {ticker} {verb}: broker.readonly is true")
             return True
         if self._order_gate is None:
             return False
@@ -635,7 +638,7 @@ class PaperTrader:
             print(f"Live {side} {ticker}: session check failed ({e}); sending anyway")
             return False
         if reason:
-            print(f"Live {side} {ticker} not sent: {reason}")
+            print(f"Live {side} {ticker} {verb}: {reason}")
             return True
         return False
 
@@ -1117,8 +1120,13 @@ class PaperTrader:
         The checks are _buy's own (_buy_plan), on the cash as it will be
         after the sale. Paper: the sale is booked at the price used here, so
         a None is certain. Live: the proceeds are an estimate (the SELL
-        fills at the market), and the broker can still refuse the order, so
-        a None means "nothing known now stands in the way".
+        fills at the market), minutes can pass between this and the BUY
+        (the gate can close in between), and the broker can still refuse
+        the order, so a None means "nothing known now stands in the way".
+
+        A ledger on hold answers here, before any SELL: the SELL of a
+        rotation used to be tried, held back, and reported by the alert
+        that is meant for a protective exit that could not be sent.
         """
         if self.orders_on_hold:
             return "ledger_not_ready"
@@ -1126,7 +1134,7 @@ class PaperTrader:
                               quiet=True, read_orders=False)
         if isinstance(plan, str):
             return plan
-        if self.live_broker is not None and self._order_blocked("BUY", ticker):
+        if self.live_broker is not None and self._order_blocked("BUY", ticker, asking=True):
             return "not_sent"
         return None
 
@@ -1402,7 +1410,7 @@ class PaperTrader:
             return 0.0
         return max(value * self.commission_rate, self.commission_min)
 
-    def _live_buy_budget(self, read_orders: bool = True) -> float:
+    def _live_buy_budget(self, read_orders: bool = True, extra_cash: float = 0.0) -> float:
         """Cash a new live BUY can use: the lower of local cash and what the
         broker will actually let us spend.
 
@@ -1417,16 +1425,22 @@ class PaperTrader:
         Local cash is not debited for a BUY until it fills, so the unfilled
         remainder of every working BUY is held back from it here.
 
-        read_orders=False leaves the broker's order list unread and holds
-        the tracked BUYs back from the broker's figure instead. For a check
-        that is followed by the real one within seconds (a rotation): the
-        order list allows one request per 5 s.
+        For the check a rotation makes before it sells:
+        - `extra_cash`, the proceeds the sale is expected to bring, is added
+          to the ledger's cash and NOT to the broker's figure. Whether the
+          broker's available funds show the proceeds of a sale at once has
+          not been observed on the account; if they lag, the BUY after the
+          sale is measured against funds without them. So the broker's
+          funds must cover the BUY as they stand.
+        - read_orders=False leaves the broker's order list unread and holds
+          the tracked BUYs back from the broker's figure instead: the order
+          list allows one request per 5 s, and _buy reads it seconds later.
         """
         buffer = 1 + self.live_buy_price_buffer_pct
         held_back = sum(
             (o["shares"] - o.get("filled", 0)) * o.get("signal_price", 0) * buffer
             for o in self.pending_orders.values() if o.get("side") == "BUY")
-        cash = self.cash - held_back
+        cash = (self.cash + extra_cash if extra_cash else self.cash) - held_back
         try:
             available = self.live_broker.get_account_summary().get("AvailableFunds")
             available = float(available)
@@ -1466,9 +1480,9 @@ class PaperTrader:
 
         _buy sends what this returns. A rotation asks it first with
         `extra_cash`, the proceeds of the sale it is about to make (counted
-        on top of the ledger's cash and of the broker's funds), `quiet` (no
-        log line: no BUY is being skipped yet) and `read_orders=False` (see
-        _live_buy_budget).
+        on top of the ledger's cash; see _live_buy_budget for the broker's
+        side), `quiet` (no log line: no BUY is being skipped yet) and
+        `read_orders=False`.
         """
         if self.reentry_cooldown_days > 0:
             last = self.last_exit.get(ticker)
@@ -1517,9 +1531,7 @@ class PaperTrader:
         # is not actionable), so skip quietly and wait for more cash or a
         # cheaper candidate. No alert: nothing was sent to the broker.
         if self.live_broker is not None:
-            budget = self._live_buy_budget(read_orders)
-            if extra_cash:
-                budget += extra_cash
+            budget = self._live_buy_budget(read_orders, extra_cash)
             padded_price = price * (1 + self.live_buy_price_buffer_pct)
             affordable = int(
                 budget / (padded_price * (1 + self.commission_rate)) / lot

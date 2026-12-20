@@ -22,6 +22,7 @@ import textwrap
 import unittest
 from collections import Counter
 from contextlib import redirect_stdout
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 from zoneinfo import ZoneInfo
@@ -402,9 +403,19 @@ class EveryPathHasACodeTests(unittest.TestCase):
             self.assertFalse(label[-1].isdigit())
 
 
+class _Clock(datetime):
+    """The monitor's clock, fixed at TS. On the real clock a case with a
+    re-entry cooldown changes its outcome once the cooldown has run out:
+    test_the_counts_add_up_to_the_buy_signals failed from 2027-01-08 on."""
+
+    @classmethod
+    def now(cls, tz=None):
+        return datetime(2026, 12, 10, 10, 0, 0, tzinfo=tz)
+
+
 def cycle(trader, alerts, prices, lunch=False):
-    """One trade step of the monitor on this ledger. Returns (the BUY-signal
-    lines printed, the monitor mock)."""
+    """One trade step of the monitor on this ledger, at TS. Returns (the
+    BUY-signal lines printed, the monitor mock)."""
     m = mock.MagicMock()
     m.tz = ZoneInfo("Asia/Tokyo")
     m.currency_symbol = "¥"
@@ -414,7 +425,7 @@ def cycle(trader, alerts, prices, lunch=False):
     m.paper_trader = trader
     m._is_lunch_break.return_value = lunch
     out = io.StringIO()
-    with redirect_stdout(out):
+    with redirect_stdout(out), mock.patch.object(monitor_module, "datetime", _Clock):
         Monitor._execute_paper_trades(m, [{"ticker": k, "price": v} for k, v in prices.items()])
     return [line for line in out.getvalue().splitlines() if line.startswith("BUY signals:")], m
 

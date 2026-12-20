@@ -21,11 +21,13 @@ import io
 import tempfile
 import unittest
 from collections import Counter
+from datetime import datetime
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 from zoneinfo import ZoneInfo
 
+from kabu_trader import monitor as monitor_module
 from kabu_trader.monitor import Monitor
 from kabu_trader.paper_trader import PaperTrader, Position
 
@@ -39,6 +41,14 @@ LOSER, NEW = "7203.T", "6758.T"
 # The loser: 100 shares bought at 1,000, now 900. Sold, it brings 90,000 less
 # the commission floor of 88: 89,912.
 PROCEEDS = 89912.0
+
+
+class _Clock(datetime):
+    """The monitor's clock, fixed at TS."""
+
+    @classmethod
+    def now(cls, tz=None):
+        return datetime(2026, 12, 10, 10, 0, 0, tzinfo=tz)
 
 
 class Broker:
@@ -212,22 +222,52 @@ class LiveTests(_Case):
         # No BUY was being skipped: the line of a skipped BUY is not printed.
         self.assertNotIn("Live BUY", self.out.getvalue())
 
-    def test_funds_that_reach_with_the_proceeds_rotate(self):
+    def test_the_brokers_funds_must_cover_the_buy_as_they_stand(self):
         # One lot with the buffer and commission: 1,050 x 100 x 1.00088 = 105,092.4.
-        t = self.live(funds=15181.0)       # + 89,912 = 105,093
+        # The proceeds of the sale (89,912) are not counted on the broker's
+        # side: its funds may not show them when the BUY is checked again.
+        t = self.live(funds=105093.0)
         self.rotated(t)
         self.assertEqual([(o["side"], o["ticker"], o["shares"]) for o in self.broker.placed],
                          [("SELL", LOSER, 100), ("BUY", NEW, 100)])
-        t = self.live(funds=15180.0)       # + 89,912 = 105,092: 40 sen short
+        t = self.live(funds=105092.0)      # 40 sen short
         self.kept(t, "cash_buffer")
         self.assertEqual(self.broker.placed, [])
+        t = self.live(funds=105092.0 - 89912.0 + 1000.0)   # would reach only with the proceeds
+        self.kept(t, "cash_buffer")
+        self.assertEqual(self.broker.placed, [])
+
+    def test_the_ledgers_cash_counts_the_proceeds(self):
+        # The ledger's cash alone does not pay for the lot; with the proceeds
+        # it does, and the broker's funds cover it anyway.
+        t = self.live(funds=1e7, cash=20000.0)
+        self.rotated(t)
+        t = self.live(funds=1e7, cash=0.0)
+        self.kept(t, "cash")
+        self.assertEqual(self.broker.placed, [])
+
+    def test_funds_that_do_not_show_the_proceeds_after_the_sale_still_buy(self):
+        # The broker's funds lag: the sale is not credited when _buy asks
+        # again. The BUY goes through, because the check did not count on it.
+        t = self.live(funds=105093.0)
+        credit = self.broker.place_order
+
+        def lagging(**kw):
+            before = self.broker.funds
+            reply = credit(**kw)
+            if kw["side"] == "SELL":
+                self.broker.funds = before
+            return reply
+        self.broker.place_order = lagging
+        self.rotated(t)
 
     def test_a_buy_that_would_not_be_sent_keeps_the_loser(self):
         gate = mock.MagicMock(side_effect=lambda side: "outside the session" if side == "BUY" else None)
         t = self.live(funds=1e7, order_gate=gate)
         self.kept(t, "not_sent")
         self.assertEqual(self.broker.placed, [])
-        self.assertIn(f"Live BUY {NEW} not sent: outside the session", self.out.getvalue())
+        # No order was tried: the line says "would not", not "not sent".
+        self.assertIn(f"Live BUY {NEW} would not be sent: outside the session", self.out.getvalue())
 
     def test_a_read_only_broker_keeps_the_loser(self):
         t = self.live(funds=1e7)
@@ -269,7 +309,7 @@ class LiveTests(_Case):
                                       "submitted_at": TS}
         self.broker.orders = [{"order_id": "9", "ticker": "9984.T", "side": "BUY", "shares": 100,
                                "status": "Submitted", "filled": 0, "remaining": 100}]
-        # 120,000 - 105,000 held back + 89,912 = 104,912: under one lot with the buffer.
+        # 120,000 - 105,000 held back = 15,000: under one lot with the buffer.
         self.kept(t, "cash_buffer")
         self.assertEqual(self.broker.placed, [])
         # The figure without the order list is the one with it, when the
@@ -321,7 +361,8 @@ class MonitorTests(_Case):
         m.config = {"line": {"notify_paper_trades": notify_trades}}
         m._mode_label, m._mode_tag, m.market_name = "Paper", "PAPER", "JP"
         m._is_lunch_break.return_value = False
-        Monitor._execute_paper_trades(m, [{"ticker": k, "price": v} for k, v in prices.items()])
+        with mock.patch.object(monitor_module, "datetime", _Clock):     # not the day the test runs on
+            Monitor._execute_paper_trades(m, [{"ticker": k, "price": v} for k, v in prices.items()])
         printed = [str(c.args[0]) for c in m.console.print.call_args_list]
         subjects = [c.args[0] for c in m._notify.call_args_list]
         return printed, subjects

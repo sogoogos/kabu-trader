@@ -413,11 +413,21 @@ outcome:
 Rotation 7203.T -> 6758.T not started: the BUY would be turned down after the sale (not enough cash)
 ```
 
-On the paper ledger a sale is therefore always followed by its BUY. Live, two
-things are not known beforehand: the price the SELL fills at, and whether the
-broker takes the BUY. A sale that was not followed by a BUY is announced like
-any other trade, marked `(rotated out)`, and so is the sale of a rotation that
-went through.
+So these outcomes now also count a `STRONG_BUY` that found every slot taken
+and could not have been bought even after a sale. `no free slot` is what is
+left: no position qualifies as the loser, the newcomer's score is not far
+enough above it, or the SELL of the rotation has not filled.
+
+On the paper ledger a sale is therefore always followed by its BUY. Live:
+
+- The proceeds of the sale are counted on top of the ledger's cash, not on top
+  of the broker's available funds: whether those show the proceeds at once has
+  not been observed. A live rotation starts only when the broker's funds cover
+  the BUY as they stand.
+- Two things cannot be known beforehand: the price the SELL fills at, and
+  whether the broker takes the BUY. A sale that was not followed by a BUY is
+  announced like any other trade, marked `(rotated out)`, and so is the sale
+  of a rotation that went through (one more LINE message per rotation).
 
 Where a 100-share lot is large against the capital, `over the position cap`
 and `not enough cash` can rule out most of a watchlist: a day of BUY signals
