@@ -367,6 +367,24 @@ Signals: 398 of 403 analysed, STRONG_BUY 1, BUY 12, SELL 30, STRONG_SELL 2, HOLD
 - The line ends in `risk-off`, `risk-on` or `filter off`. `risk-on` is also
   what a filter that could not fetch its inputs reports: it fails open.
 
+### The order in which a cycle's signals are traded
+
+The signals of a cycle are traded SELLs first, then the BUYs from the highest
+score down. Slots are few, so the order decides which BUY gets one:
+
+- A position sold on its SELL signal frees its slot and its cash for the best
+  BUY of the same cycle. A `STRONG_BUY` therefore does not rotate a loser out
+  just before a SELL signal frees a slot, as long as that SELL fills at once.
+  A live SELL that is left working keeps its slot until it fills.
+- BUYs with the same score (scores are whole numbers, so that is common) are
+  taken in an order that depends on the day and the ticker. It is the same in
+  every cycle of a day and after a restart, and it favours no name over time.
+
+Until this was changed the signals were traded in watchlist order, so with one
+free slot the name listed first was bought whatever its score. TSE codes are
+grouped by industry, which gave the low codes most of the slots. The alerts,
+`signals.json` and the LINE messages keep the watchlist order.
+
 ### BUY signals that are not bought
 
 A BUY signal left after the gates is not an order yet: the ledger turns it
