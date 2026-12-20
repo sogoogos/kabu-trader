@@ -439,6 +439,11 @@ class PaperTrader:
         # of BUY_OUTCOMES, None for any other signal. For the log only; no
         # decision reads it.
         self.buy_outcome: Optional[str] = None
+        # The SELL a rotation booked while the last signal was processed, or
+        # None. process_signal returns one action, the BUY; this is how the
+        # monitor learns of the sale that made room for it (or that was made
+        # and not followed by a BUY after all).
+        self.rotated_out: Optional[dict] = None
         # ticker -> live order the broker accepted but has not (fully) filled.
         # Only the filled part of an order is booked; the rest is polled on
         # later cycles (poll_pending_orders) and booked when it fills. While an
@@ -610,15 +615,18 @@ class PaperTrader:
         """
         return getattr(self.live_broker, "readonly", False) is True
 
-    def _order_blocked(self, side: str, ticker: str) -> bool:
-        """True (and log why) if the order must not be sent now."""
+    def _order_blocked(self, side: str, ticker: str, asking: bool = False) -> bool:
+        """True (and log why) if the order must not be sent now. `asking`:
+        no order is being tried (a rotation asks before it sells), and the
+        line says so."""
+        verb = "would not be sent" if asking else "not sent"
         # A read-only broker is a configured state, not a failure. Skip here
         # with a log line: sending the order into the adapter's refusal would
         # raise an order-failure alert on every attempt, and a due stop is
         # retried on every fast-stop tick. The monitor announces read-only
         # mode once at start.
         if self.broker_readonly:
-            print(f"Live {side} {ticker} not sent: broker.readonly is true")
+            print(f"Live {side} {ticker} {verb}: broker.readonly is true")
             return True
         if self._order_gate is None:
             return False
@@ -630,7 +638,7 @@ class PaperTrader:
             print(f"Live {side} {ticker}: session check failed ({e}); sending anyway")
             return False
         if reason:
-            print(f"Live {side} {ticker} not sent: {reason}")
+            print(f"Live {side} {ticker} {verb}: {reason}")
             return True
         return False
 
@@ -960,6 +968,7 @@ class PaperTrader:
         """
         action = None
         self.buy_outcome = None
+        self.rotated_out = None
 
         # BUY signals. A ticker whose BUY is already working gets nothing
         # more: going on to the slot check could rotate a loser out for a BUY
@@ -1078,7 +1087,21 @@ class PaperTrader:
             held_score = self.positions[old_ticker].signal_score
             if score < held_score + self.rotation_min_score_margin:
                 return None
-        self._sell(old_ticker, old_price, "rotated_out", timestamp)
+        # Would the newcomer be bought once the loser is sold? Asked before
+        # the sale: selling first left a realized loss and an empty slot
+        # whenever _buy then turned the newcomer down (cooldown, a lot the
+        # cash does not pay for even with the proceeds, a BUY refused
+        # earlier today, orders not being sent).
+        value = old_price * self.positions[old_ticker].shares
+        refusal = self._buy_refusal_after_sale(
+            new_ticker, price, timestamp, value - self._commission(value))
+        if refusal:
+            print(f"Rotation {old_ticker} -> {new_ticker} not started: the BUY would "
+                  f"be turned down after the sale "
+                  f"({dict(BUY_OUTCOMES).get(refusal, refusal)})")
+            self.buy_outcome = refusal
+            return None
+        self.rotated_out = self._sell(old_ticker, old_price, "rotated_out", timestamp)
         if old_ticker in self.positions or old_ticker in self.pending_orders:
             # The SELL has not fully executed (still working, partly filled or
             # failed). Buying now would hold max_positions + 1; the slot frees
@@ -1087,6 +1110,33 @@ class PaperTrader:
                   f"the {old_ticker} SELL has not filled")
             return None
         return self._buy(new_ticker, name, price, score, reasons, timestamp, atr)
+
+    def _buy_refusal_after_sale(self, ticker: str, price: float, timestamp: str,
+                                proceeds: float) -> Optional[str]:
+        """The code (see BUY_OUTCOMES) of the reason a BUY of `ticker` would
+        not be sent once `proceeds` have come in from a sale, or None if it
+        would be. Sends nothing and leaves the ledger as it is.
+
+        The checks are _buy's own (_buy_plan), on the cash as it will be
+        after the sale. Paper: the sale is booked at the price used here, so
+        a None is certain. Live: the proceeds are an estimate (the SELL
+        fills at the market), minutes can pass between this and the BUY
+        (the gate can close in between), and the broker can still refuse
+        the order, so a None means "nothing known now stands in the way".
+
+        A ledger on hold answers here, before any SELL: the SELL of a
+        rotation used to be tried, held back, and reported by the alert
+        that is meant for a protective exit that could not be sent.
+        """
+        if self.orders_on_hold:
+            return "ledger_not_ready"
+        plan = self._buy_plan(ticker, price, timestamp, extra_cash=proceeds,
+                              quiet=True, read_orders=False)
+        if isinstance(plan, str):
+            return plan
+        if self.live_broker is not None and self._order_blocked("BUY", ticker, asking=True):
+            return "not_sent"
+        return None
 
     def _effective_stop_pct(self, pos: "Position") -> float:
         """Stop-loss distance (as a positive fraction) for one position.
@@ -1360,7 +1410,7 @@ class PaperTrader:
             return 0.0
         return max(value * self.commission_rate, self.commission_min)
 
-    def _live_buy_budget(self) -> float:
+    def _live_buy_budget(self, read_orders: bool = True, extra_cash: float = 0.0) -> float:
         """Cash a new live BUY can use: the lower of local cash and what the
         broker will actually let us spend.
 
@@ -1374,17 +1424,31 @@ class PaperTrader:
 
         Local cash is not debited for a BUY until it fills, so the unfilled
         remainder of every working BUY is held back from it here.
+
+        For the check a rotation makes before it sells:
+        - `extra_cash`, the proceeds the sale is expected to bring, is added
+          to the ledger's cash and NOT to the broker's figure. Whether the
+          broker's available funds show the proceeds of a sale at once has
+          not been observed on the account; if they lag, the BUY after the
+          sale is measured against funds without them. So the broker's
+          funds must cover the BUY as they stand.
+        - read_orders=False leaves the broker's order list unread and holds
+          the tracked BUYs back from the broker's figure instead: the order
+          list allows one request per 5 s, and _buy reads it seconds later.
         """
         buffer = 1 + self.live_buy_price_buffer_pct
-        cash = self.cash - sum(
+        held_back = sum(
             (o["shares"] - o.get("filled", 0)) * o.get("signal_price", 0) * buffer
             for o in self.pending_orders.values() if o.get("side") == "BUY")
+        cash = (self.cash + extra_cash if extra_cash else self.cash) - held_back
         try:
             available = self.live_broker.get_account_summary().get("AvailableFunds")
             available = float(available)
         except Exception as e:
             print(f"Live BUY budget: broker AvailableFunds unavailable ({e}); using local cash")
             return cash
+        if not read_orders:
+            return min(cash, available - held_back)
         try:
             orders = self.live_broker.get_orders() or []
         except Exception as e:
@@ -1406,6 +1470,87 @@ class PaperTrader:
                 continue  # not ours / nothing left — can't price it
             reserved += remaining * ref_price * buffer
         return min(cash, available - reserved)
+
+    def _buy_plan(self, ticker: str, price: float, timestamp: str,
+                  extra_cash: float = 0.0, quiet: bool = False,
+                  read_orders: bool = True):
+        """What a BUY of `ticker` at `price` would be: (shares, cost,
+        commission), or the code (see BUY_OUTCOMES) of the reason it would
+        not be sent. Sends nothing and leaves the ledger as it is.
+
+        _buy sends what this returns. A rotation asks it first with
+        `extra_cash`, the proceeds of the sale it is about to make (counted
+        on top of the ledger's cash; see _live_buy_budget for the broker's
+        side), `quiet` (no log line: no BUY is being skipped yet) and
+        `read_orders=False`.
+        """
+        if self.reentry_cooldown_days > 0:
+            last = self.last_exit.get(ticker)
+            if last:
+                last_dt = self._parse_timestamp(last)
+                now_dt = self._parse_timestamp(timestamp)
+                if last_dt and now_dt:
+                    days_since = (now_dt - last_dt).total_seconds() / 86400
+                    if days_since < self.reentry_cooldown_days:
+                        return "cooldown"
+
+        today = timestamp[:10]
+        if self._buy_rejected_on.get(ticker) == today:
+            return "refused_today"
+
+        cash = self.cash + extra_cash if extra_cash else self.cash
+        position_value = min(
+            self.initial_capital * self.position_size_pct,
+            cash,
+        )
+
+        lot = self.shares_per_lot
+        shares = max(lot, int(position_value / price / lot) * lot)
+        cap = self._position_cap()
+        if cap is not None:
+            if price * lot > cap:
+                if not quiet:
+                    print(f"BUY {ticker} skipped: one lot ({lot} @ {price:,.2f} = "
+                          f"{price * lot:,.0f}) exceeds max_position_pct "
+                          f"{self.max_position_pct:.0%} of capital ({cap:,.0f})")
+                return "position_cap"
+            # Whole lots that fit the cap; at least one (checked above). The
+            # epsilon keeps a lot costing exactly the cap from rounding to 0.
+            max_lots = max(1, int(cap / (price * lot) + 1e-9))
+            shares = min(shares, max_lots * lot)
+        cost = price * shares
+        commission = self._commission(cost)
+
+        if cost + commission > cash:
+            return "cash"
+
+        # Only submit live orders that survive the price buffer (see
+        # live_buy_price_buffer_pct in __init__). Shrink to what fits at the
+        # padded price; below one lot there is nothing valid to submit
+        # (TSE trades in 100-share units — the broker's "suggestedSize: 99"
+        # is not actionable), so skip quietly and wait for more cash or a
+        # cheaper candidate. No alert: nothing was sent to the broker.
+        if self.live_broker is not None:
+            budget = self._live_buy_budget(read_orders, extra_cash)
+            padded_price = price * (1 + self.live_buy_price_buffer_pct)
+            affordable = int(
+                budget / (padded_price * (1 + self.commission_rate)) / lot
+            ) * lot
+            if affordable < shares:
+                if affordable < lot:
+                    if not quiet:
+                        print(f"Live BUY {ticker}: skipped — {shares} shares @¥{price:,.2f} "
+                              f"won't fit cash ¥{budget:,.2f} with "
+                              f"{self.live_buy_price_buffer_pct:.0%} price buffer")
+                    return "cash_buffer"
+                if not quiet:
+                    print(f"Live BUY {ticker}: downsized {shares} → {affordable} shares "
+                          f"to fit cash ¥{budget:,.2f} with "
+                          f"{self.live_buy_price_buffer_pct:.0%} price buffer")
+                shares = affordable
+                cost = price * shares
+                commission = self._commission(cost)
+        return shares, cost, commission
 
     def _buy(self, ticker: str, name: str, price: float, score: int,
              reasons: List[str], timestamp: str,
@@ -1446,73 +1591,12 @@ class PaperTrader:
             self.buy_outcome = "order_tracked"
             return None
 
-        if self.reentry_cooldown_days > 0:
-            last = self.last_exit.get(ticker)
-            if last:
-                last_dt = self._parse_timestamp(last)
-                now_dt = self._parse_timestamp(timestamp)
-                if last_dt and now_dt:
-                    days_since = (now_dt - last_dt).total_seconds() / 86400
-                    if days_since < self.reentry_cooldown_days:
-                        self.buy_outcome = "cooldown"
-                        return None
-
+        plan = self._buy_plan(ticker, price, timestamp)
+        if isinstance(plan, str):
+            self.buy_outcome = plan
+            return None
+        shares, cost, commission = plan
         today = timestamp[:10]
-        if self._buy_rejected_on.get(ticker) == today:
-            self.buy_outcome = "refused_today"
-            return None
-
-        position_value = min(
-            self.initial_capital * self.position_size_pct,
-            self.cash,
-        )
-
-        lot = self.shares_per_lot
-        shares = max(lot, int(position_value / price / lot) * lot)
-        cap = self._position_cap()
-        if cap is not None:
-            if price * lot > cap:
-                print(f"BUY {ticker} skipped: one lot ({lot} @ {price:,.2f} = "
-                      f"{price * lot:,.0f}) exceeds max_position_pct "
-                      f"{self.max_position_pct:.0%} of capital ({cap:,.0f})")
-                self.buy_outcome = "position_cap"
-                return None
-            # Whole lots that fit the cap; at least one (checked above). The
-            # epsilon keeps a lot costing exactly the cap from rounding to 0.
-            max_lots = max(1, int(cap / (price * lot) + 1e-9))
-            shares = min(shares, max_lots * lot)
-        cost = price * shares
-        commission = self._commission(cost)
-
-        if cost + commission > self.cash:
-            self.buy_outcome = "cash"
-            return None
-
-        # Only submit live orders that survive the price buffer (see
-        # live_buy_price_buffer_pct in __init__). Shrink to what fits at the
-        # padded price; below one lot there is nothing valid to submit
-        # (TSE trades in 100-share units — the broker's "suggestedSize: 99"
-        # is not actionable), so skip quietly and wait for more cash or a
-        # cheaper candidate. No alert: nothing was sent to the broker.
-        if self.live_broker is not None:
-            budget = self._live_buy_budget()
-            padded_price = price * (1 + self.live_buy_price_buffer_pct)
-            affordable = int(
-                budget / (padded_price * (1 + self.commission_rate)) / lot
-            ) * lot
-            if affordable < shares:
-                if affordable < lot:
-                    print(f"Live BUY {ticker}: skipped — {shares} shares @¥{price:,.2f} "
-                          f"won't fit cash ¥{budget:,.2f} with "
-                          f"{self.live_buy_price_buffer_pct:.0%} price buffer")
-                    self.buy_outcome = "cash_buffer"
-                    return None
-                print(f"Live BUY {ticker}: downsized {shares} → {affordable} shares "
-                      f"to fit cash ¥{budget:,.2f} with "
-                      f"{self.live_buy_price_buffer_pct:.0%} price buffer")
-                shares = affordable
-                cost = price * shares
-                commission = self._commission(cost)
 
         # Live order routing — submit before mutating local state. If the
         # broker rejects, we abort the local update so paper state stays
