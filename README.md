@@ -374,7 +374,8 @@ score down. Slots are few, so the order decides which BUY gets one:
 
 - A position sold on its SELL signal frees its slot and its cash for the best
   BUY of the same cycle. A `STRONG_BUY` therefore does not rotate a loser out
-  while a SELL signal is about to free a slot anyway.
+  just before a SELL signal frees a slot, as long as that SELL fills at once.
+  A live SELL that is left working keeps its slot until it fills.
 - BUYs with the same score (scores are whole numbers, so that is common) are
   taken in an order that depends on the day and the ticker. It is the same in
   every cycle of a day and after a restart, and it favours no name over time.

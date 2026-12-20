@@ -101,15 +101,18 @@ def _trade_order(alerts: list, day: str) -> list:
     codes are grouped by industry, so the low codes took most of the slots.
 
     The SELLs go first so that the slot and the cash of a position sold on
-    its signal are there for the best BUY of the same cycle, and so that a
-    STRONG_BUY does not rotate a loser out just before a SELL signal would
-    have freed a slot anyway.
+    its signal are there for the best BUY of the same cycle. A STRONG_BUY
+    then does not rotate a loser out just before a SELL signal frees a
+    slot, provided that SELL fills at once; a live SELL that is left
+    working keeps its slot, and the STRONG_BUY may still rotate another
+    position out, as it did before.
 
     BUYs with the same score (scores are whole numbers, so that is common)
     are ordered by a hash of the day and the ticker: no name is favoured
     over time, and the order is the same in every cycle of a day and after
     a restart. Never raises: if the alerts are not what is expected they
-    are returned as they came.
+    are returned as they came, with a line in the log (the trade step is
+    worth more than its order).
     """
     try:
         buys = [a for a in alerts if a["signal"] in ("STRONG_BUY", "BUY")]
@@ -120,7 +123,9 @@ def _trade_order(alerts: list, day: str) -> list:
             return (-float(alert["score"]), mix)
 
         return rest + sorted(buys, key=rank)
-    except Exception:  # noqa: BLE001 - the order must not cost the trade step
+    except Exception as e:  # noqa: BLE001 - the order must not cost the trade step
+        print(f"Trade order: the alerts are taken in watchlist order "
+              f"({type(e).__name__}: {e})")
         return list(alerts)
 
 
