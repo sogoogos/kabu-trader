@@ -63,6 +63,8 @@ class Seen:
         self.executions_error = None
         self.list_error = None
         self.rows_have_price = True     # whether a row of the order list gives a fill price
+        self.rows_have_size = True      # ... its size
+        self.rows_show_fills = True     # ... what has filled
         self.more_executions = []       # rows the tests add to the executions as they are
         self.list_reads = 0
         self._n = 0
@@ -145,7 +147,9 @@ class Seen:
             if o["status"] in ENDED and not (o["ended_in"] == self.session or o["listed_to_all"]):
                 continue
             rows.append({"order_id": o["id"], "coid": o["coid"], "ticker": T, "side": o["side"],
-                         "shares": o["shares"], "status": o["status"], "filled": o["filled"],
+                         "shares": o["shares"] if self.rows_have_size else 0,
+                         "status": o["status"],
+                         "filled": o["filled"] if self.rows_show_fills else 0,
                          "remaining": o["shares"] - o["filled"],
                          "avg_fill_price": self._avg(o) if self.rows_have_price else 0.0})
         for row in self.left:
@@ -351,7 +355,7 @@ class TheFirstOrderEndedUnfilledTests(_Twin):
         for name, row, sent in (("no size", dict(base, shares=0), 2),
                                 ("size not given", dict(base, shares=None), 2),
                                 ("the other side", dict(base, side="BUY"), 2),
-                                ("no side", dict(base, side="", shares=0), 2),
+                                ("no side and no size", dict(base, side="", shares=0), 2),
                                 ("another id", dict(base, coid="kt-9-900"), 3)):
             with self.subTest(row=name):
                 b, t = self.lost_and_ended()
@@ -638,7 +642,7 @@ class ARowThatChangesItsStatusTests(_Twin):
         b.get_orders = rows
         self.run_to(t, 1, 60)
         self.assertEqual(self.titles().count("Live SELL order found at the broker: 7203.T"), 1)
-        self.assertLessEqual(len(b.requests), 3)
+        self.assertEqual(len(b.requests), 2)             # and no new SELL while it keeps changing
 
     def test_and_the_looks_ask_for_everything_again(self):
         b, t = self.lost_and_ended()
@@ -715,6 +719,110 @@ class TheFirstOrderTurnedDownAfterAPartTests(_Twin):
         self.tick(t, 4)
         order = t.pending_orders[T]
         self.assertEqual((order["order_id"], order["unconfirmed"]), ("", True))
+
+    def test_the_part_booked_before_and_a_row_that_does_not_show_it(self):
+        # What is booked through the row's id is a fill of the order too,
+        # whatever the row itself says.
+        b, t, first = self.found_working()
+        b.fill(first, 100)
+        self.assertEqual(sum(x["shares"] for x in self.tick(t, 4)), 100)
+        b.rows_show_fills = False
+        b.executions_error = RuntimeError("503")
+        self.turned_down(b, first)
+        trades = self.tick(t, 5)             # ended, not given back; the rest is sold at once
+        self.assertEqual([(x["action"], x["shares"]) for x in trades], [("SELL", 100)])
+        self.assertEqual((t.positions, t.pending_orders, b.positions[T]), ({}, {}, 0))
+        self.assertEqual([r["coid"] for r in b.requests], ["kt-1-100", "kt-1-100", "kt-1-300"])
+        self.never_two_at_once(b)
+
+    def test_a_row_without_a_size_is_still_the_order(self):
+        # Size 0 is "not given", not another size.
+        b, t = self.start(["arrives", "fill"], shares=200)
+        self.stop(t, 0)
+        first = b.orders[0]
+        first["hidden"] = True
+        self.run_to(t, 1, 2)
+        first["hidden"] = False
+        b.rows_have_size = False
+        self.tick(t, 3)
+        order = t.pending_orders[T]
+        self.assertEqual((order["order_id"], order["shares"]), ("A1", 200))
+
+    def test_a_fill_count_that_cannot_be_read_counts_as_a_fill(self):
+        for row, filled in (({"filled": 100}, True), ({"filled": "100.0"}, True),
+                            ({"filled": "n/a"}, True), ({"filled": object()}, True),
+                            ({"filled": 0}, False), ({"filled": "0"}, False),
+                            ({"filled": None}, False), ({}, False)):
+            with self.subTest(row=str(row)):
+                self.assertIs(PaperTrader._row_filled(row), filled)
+        b, t, first = self.found_working()
+        rows = b.get_orders
+        b.get_orders = lambda: [dict(r, filled="n/a") if r["order_id"] == "A1" else r for r in rows()]
+        self.turned_down(b, first)
+        self.tick(t, 4)
+        self.assertNotIn(T, t.pending_orders)            # its end, not a row to give back
+
+
+class TrackedByTheCodeBeforeTests(_Twin):
+    """An order the code before this one tracked, continued by this one
+    after a deploy. That code could take the row a refusal left for the
+    order: its id on an order that is `exists` and `coid_shared`, and no
+    `adopted` mark."""
+
+    def test_a_refusal_row_it_took_for_the_order_is_given_back(self):
+        b, t = self.start(["arrives", "work"])
+        self.stop(t, 0)
+        first = b.orders[0]
+        first["hidden"] = True               # working, and no list shows it
+        self.run_to(t, 1, 2)                 # given up; the replacement is refused
+        order = t.pending_orders[T]
+        # As the code before left it: the row's id, the replacement's marks.
+        for key in ("unconfirmed", "absent_checks", "looked_at"):
+            order.pop(key, None)
+        order.update(order_id="L1", coid_shared=True, exists=True)
+        self.assertNotIn("adopted", order)
+        self.tick(t, 3)
+        order = t.pending_orders[T]
+        self.assertEqual((order["order_id"], order["unconfirmed"]), ("", True))
+        self.assertIn("it may be the row a refused request left", self.out.getvalue())
+
+
+class WhyNothingIsConcludedTests(_Twin):
+    """The alert after 15 minutes names what the list did not give."""
+
+    def waiting(self, rows_more=(), restart=False, flicker=False):
+        b, t = self.start(["arrives", "fill"], shares=200)
+        self.stop(t, 0)
+        first = b.orders[0]
+        b.end(first, "Cancelled")
+        first["hidden"] = True
+        self.run_to(t, 1, 2)
+        if restart:
+            b.restart()
+        rows = b.get_orders
+        b.get_orders = lambda: rows() + [dict(r) for r in rows_more]
+        self.run_to(t, 3, 20)
+        self.assertEqual(len(b.requests), 2)
+        (body,) = [body for subject, body in self.alerts()
+                   if subject.endswith("Live SELL order cannot be looked for: 7203.T")]
+        self.assertIn("the broker said its client order id is taken, and ", body)
+        return body
+
+    def test_nothing_under_the_id(self):
+        self.assertIn("shows nothing under its client order id, not even the row a refusal leaves",
+                      self.waiting(restart=True))
+
+    def test_a_sell_placed_by_hand(self):
+        body = self.waiting([dict(RowsThatAreNotOursTests.HAND)])
+        self.assertIn("shows another SELL for 7203.T that has not ended, under another client "
+                      "order id or none (placed by hand, say): no SELL is sent beside it", body)
+
+    def test_a_row_of_another_size(self):
+        body = self.waiting([{"order_id": "Z1", "coid": "kt-1-100", "ticker": T, "side": "SELL",
+                              "shares": 300, "status": "Submitted", "filled": 0,
+                              "remaining": 300, "avg_fill_price": 0.0}])
+        self.assertIn("shows row(s) under its client order id that cannot be taken for the "
+                      "order: another size, or more than one that has not ended", body)
 
 
 class Issue77Tests(_Twin):

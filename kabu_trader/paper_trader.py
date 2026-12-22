@@ -2244,8 +2244,11 @@ class PaperTrader:
                 and (listed is not None or not past_day)):
             row = listed if listed is not None else self._listed_row(ticker, order, timestamp)
             row_status = (row or {}).get("status") or ""
-            if (row_status.lower() == "inactive" and order.get("adopted")
-                    and (order.get("exists") or order.get("coid_shared"))
+            # (`exists`: such an order never gets its id from a reply. One
+            # that was found by the code before this one has no `adopted`.)
+            if (row_status.lower() == "inactive"
+                    and (order.get("exists")
+                         or (order.get("adopted") and order.get("coid_shared")))
                     and not order["filled"] and not self._row_filled(row)):
                 # An Inactive row under an id that reads "not found" is
                 # what a refused request leaves in the list. This one was
@@ -2442,10 +2445,13 @@ class PaperTrader:
 
     def _find_order_row(self, ticker: str, order: dict):
         """Look for a tracked order that has no id in the broker's order
-        list. Returns (row or None, whether the list could be read, whether
-        it shows the id and nothing alive: rows under the order's client
-        order id that are all Inactive, and no order of that side for the
-        ticker under any other id or none that has not ended).
+        list. Returns (row or None, whether the list could be read, what
+        keeps the list from showing that an order under the client order
+        id has ended). That last is None when the list shows the id and
+        nothing alive: rows under the id that are all Inactive, and no
+        order of that side for the ticker under any other id or none that
+        has not ended. Otherwise it says which of these is missing, in
+        words for the person who is told.
 
         An order sent under a client order id is only ever a row under
         that id (_row_under_coid says which, if any): the rows of our
@@ -2469,7 +2475,7 @@ class PaperTrader:
             rows = self.live_broker.get_orders() or []
         except Exception as e:
             print(f"Live {order['side']} {ticker}: order list unavailable ({e})")
-            return None, False, False
+            return None, False, "the broker's order list cannot be read"
         rows = [o for o in rows if o.get("order_id")]
         coid = order.get("coid") or ""
         if coid:
@@ -2483,15 +2489,29 @@ class PaperTrader:
                 # keep, has the size of the refused request). Nothing to
                 # go by, and no look.
                 row = None
-            only_inactive = bool(mine) and all(
-                (o.get("status") or "").lower() == "inactive" for o in mine)
             # Anything that has not ended may still fill: working,
             # PendingCancel, a status we do not know.
             beside = any(o.get("ticker") == ticker
                          and (o.get("side") or "").upper() == order["side"]
                          and (o.get("status") or "").lower() not in _BROKER_TERMINAL_STATUSES
                          for o in rows if o.get("coid") != coid)
-            return row, True, row is None and only_inactive and not beside
+            side = order["side"]
+            if row is not None:
+                short = "the order is on the broker's order list"
+            elif not mine:
+                short = ("the broker's order list shows nothing under its client order "
+                         "id, not even the row a refusal leaves")
+            elif not all((o.get("status") or "").lower() == "inactive" for o in mine):
+                short = ("the broker's order list shows row(s) under its client order id "
+                         "that cannot be taken for the order: another size, or more than "
+                         "one that has not ended")
+            elif beside:
+                short = (f"the broker's order list shows another {side} for {ticker} that "
+                         f"has not ended, under another client order id or none (placed "
+                         f"by hand, say): no {side} is sent beside it")
+            else:
+                short = None
+            return row, True, short
         cands = [o for o in rows
                  if o.get("ticker") == ticker
                  and (o.get("side") or "").upper() == order["side"]]
@@ -2513,7 +2533,7 @@ class PaperTrader:
                             and self._row_shares(o) == size]
         else:
             pick = working or cands
-        return (pick[0] if len(pick) == 1 else None), True, False
+        return (pick[0] if len(pick) == 1 else None), True, "the order has no client order id"
 
     @staticmethod
     def _row_under_coid(rows: list, order: dict) -> Optional[dict]:
@@ -2682,7 +2702,7 @@ class PaperTrader:
         looked at, and it ends with the trading day.
         """
         side = order["side"]
-        row, readable, only_inactive = self._find_order_row(ticker, order)
+        row, readable, short = self._find_order_row(ticker, order)
         if row is not None:
             order["order_id"] = str(row["order_id"])
             size = self._row_shares(row)
@@ -2724,18 +2744,18 @@ class PaperTrader:
                 return False
             self._alert_if_unresolved(ticker, order, timestamp)
             return False
-        if order.get("exists") and not only_inactive:
+        if order.get("exists") and short is not None:
             # The id is taken at the broker, and this list does not show
             # the row a refusal leaves under it (or shows rows under it
-            # that cannot be told apart): no look.
+            # that cannot be told apart, or another order of that side for
+            # the ticker that is alive): no look.
             if (self._executions_due(ticker, order, timestamp)
                     and self._book_from_executions(ticker, order, timestamp,
                                                    booked) == "done"):
                 return False
             self._alert_if_unresolved(
                 ticker, order, timestamp,
-                why="the broker's order list shows nothing to go by under its "
-                    "client order id, although the broker said that id is taken")
+                why=f"the broker said its client order id is taken, and {short}")
             return False
         if not self._look_counts(order, timestamp):
             return False

@@ -490,8 +490,9 @@ class LostSellReplyTests(_Case):
         self.assertIn("It may be working, filled or ended.", body)
         self.assertNotIn("retried on every check", body)
         body = self.alerts()[3][1]
-        self.assertIn("the broker's order list shows nothing to go by under its client order "
-                      "id, although the broker said that id is taken", body)
+        self.assertIn("the broker said its client order id is taken, and the broker's order "
+                      "list shows nothing under its client order id, not even the row a refusal "
+                      "leaves", body)
         self.assertIn("its stop included", body)
 
     def test_once_the_list_shows_it_the_order_is_followed(self):
