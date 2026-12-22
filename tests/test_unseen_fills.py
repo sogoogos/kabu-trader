@@ -486,21 +486,60 @@ class ReplacementUnderAReusedIdTests(_Case):
         self.assertIn("[kabu-trader] Live SELL blocked, not held at broker: 7203.T",
                       self.subjects())
 
-    def test_a_replacement_the_broker_refused_as_a_twin_is_not_told_by_it_either(self):
-        # "Refused as a twin" says that an order under the id is there. It
-        # may be the first one with its rest still working: its fill,
-        # booked for the replacement, would end the tracking, and the next
-        # stop would sell beside that rest.
+    def test_a_replacement_the_broker_refused_as_a_twin_stands_for_the_first_order(self):
+        # "Refused as a twin" says that the id is taken. It has been used
+        # for the first order only, so that is the order at the broker, and
+        # it is tracked again as itself: for its own 200 shares, not the
+        # 100 the replacement was sized for. Its fill of 100 is then a part
+        # and not the whole: it is booked, the tracking goes on, and no
+        # stop sells beside a rest that may still be working.
         b, t = self.replaced(OrderOutcomeUnknown("known id", coid=COID, exists=True))
         order = t.pending_orders["7203.T"]
-        self.assertEqual((order["order_id"], order["shares"], order["coid_shared"]),
-                         ("", 100, True))
+        self.assertEqual((order["order_id"], order["shares"], order["exists"]),
+                         ("", 200, True))
+        self.assertNotIn("coid_shared", order)
         b.executions = [fill(100, 890.0, order_id="5")]
-        for minute in (3, 4, 5, 30):
+        trades = self.tick(t, 3)
+        self.assertEqual([(x["action"], x["shares"], x["price"]) for x in trades],
+                         [("SELL", 100, 890.0)])
+        for minute in (4, 5, 30):
+            self.assertEqual(self.tick(t, minute), [])
+        self.assertEqual(t.positions["7203.T"].shares, 100)  # what the broker holds
+        self.assertEqual(t.pending_orders["7203.T"]["filled"], 100)
+        self.assertEqual(len(b.placed), 2)                   # no SELL beside its rest
+
+    def test_a_twin_of_one_of_two_orders_is_still_not_told_by_the_shared_id(self):
+        # Two requests went out under the id before the refusal (the first
+        # order, and a replacement that got no answer): the refusal does
+        # not say which of them is at the broker. Tracked as before, with
+        # the size it was sent for, and not told by the shared id.
+        b = Broker(place=[OrderOutcomeUnknown("TimeoutError", coid=COID),
+                          OrderOutcomeUnknown("TimeoutError", coid=COID),
+                          OrderOutcomeUnknown("known id", coid=COID, exists=True)])
+        t = self.trader(b, shares=200)
+        self.stop(t, 0)
+        b.positions = {"7203.T": 100}
+        for minute in (1, 2, 3, 4):
+            self.tick(t, minute)
+        order = t.pending_orders["7203.T"]
+        self.assertEqual((order["shares"], order["coid_shared"], order["exists"]),
+                         (100, True, True))
+        b.executions = [fill(100, 890.0, order_id="5")]
+        for minute in (5, 6, 30):
             self.assertEqual(self.tick(t, minute), [])
         self.assertEqual(t.positions["7203.T"].shares, 200)
         self.assertIn("7203.T", t.pending_orders)            # kept, as before #74
-        self.assertEqual(len(b.placed), 2)
+        self.assertEqual(len(b.placed), 3)                   # and no SELL beside it
+        # With the row the refusal leaves on the list as well: the fill
+        # under the id says an order under it filled, so it is kept.
+        b.orders = [{"order_id": "L1", "coid": COID, "ticker": "7203.T", "side": "SELL",
+                     "status": "Inactive", "shares": 100}]
+        for minute in (31, 32, 33, 60):
+            self.assertEqual(self.tick(t, minute), [])
+        self.assertIn("7203.T", t.pending_orders)
+        self.assertEqual(len(b.placed), 3)
+        self.assertIn("[kabu-trader] Live SELL has fills that cannot be booked: 7203.T",
+                      self.subjects())
 
     def test_two_replacements_under_one_id_do_not_end_in_a_fourth_order(self):
         # The chain from the review. A: lost, sold 100, its rest ended. B

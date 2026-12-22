@@ -443,12 +443,18 @@ class IBKRWebAPIBroker:
 
     @staticmethod
     def _ticker_from_position(pos: dict) -> str:
-        """Map a Web API position/order row back to our ticker convention."""
+        """Map a Web API position/order row back to our ticker convention.
+
+        A position row gives its currency under `currency`. A row of the
+        order list does not: it has `cashCcy` (seen on the live account,
+        2026-12-21). Read without it, every order row came back as a bare
+        "7203" and matched nothing the ledger keys by "7203.T".
+        """
         raw = (pos.get("ticker") or pos.get("contractDesc") or pos.get("symbol")
                or pos.get("description") or "")  # description: /portfolio2 rows  # VERIFY
         raw = str(raw)
         symbol = raw.split()[0] if raw else ""
-        currency = pos.get("currency") or pos.get("baseCurrency")
+        currency = pos.get("currency") or pos.get("baseCurrency") or pos.get("cashCcy")
         if currency == "JPY":
             return f"{symbol}.T"
         return symbol
@@ -491,8 +497,18 @@ class IBKRWebAPIBroker:
         Raises OrderOutcomeUnknown when the request was made and the error
         is not the broker's refusal (see _order_refused): the order may be
         there. `coid` re-uses a client order id, for sending again an order
-        whose first copy may exist: the broker is expected to refuse a
-        second order under the same id (VERIFY).
+        whose first copy may exist: the broker refuses a second order under
+        an id it has registered (OrderOutcomeUnknown with `exists`).
+
+        Seen on the live account, 2026-12-22, for an order held outside
+        trading hours: the second order is refused from the session that
+        placed the first and from one started later, and it is refused
+        still after the first order was cancelled. So `exists` says the id
+        is taken, which means the first order reached the broker; it does
+        not say that order is working. Each refusal also leaves a row of
+        its own in the session's order list (status Inactive, the same
+        client order id, an order id that reads "not found"): see
+        get_orders.
         """
         self._refuse_if_readonly(f"{side} {shares} {ticker}")
         from ibind import OrderRequest
@@ -687,8 +703,8 @@ class IBKRWebAPIBroker:
             return None
 
     def _row_ticker(self, p: dict) -> str:
-        """Our ticker for a position row: by conid when we resolved that
-        conid ourselves (exact), else from the row's symbol text."""
+        """Our ticker for a position or order row: by conid when we resolved
+        that conid ourselves (exact), else from the row's symbol text."""
         cid = self._row_conid(p)
         if cid is not None:
             for ticker, known in self._conid_cache.items():
@@ -735,6 +751,20 @@ class IBKRWebAPIBroker:
         return int(total)
 
     def get_orders(self) -> list[dict]:
+        """The broker's order list, each row as
+            {order_id, coid, ticker, side, shares, status, filled,
+             remaining, avg_fill_price}
+
+        `coid` is the client order id the order was sent under (`order_ref`
+        on the row; seen 2026-12-21). It does not single out one row: a
+        request the broker refused because the id was taken leaves a row
+        with that id too, status Inactive, under an order id of its own that
+        answers "not found" to a status read and "doesn't exist" to a
+        cancel (seen 2026-12-22). Such a row is not an order.
+
+        `ticker` is ours by the contract id where this adapter resolved
+        that id itself, else from the row's symbol and `cashCcy`.
+        """
         client = self._ensure()
 
         def _fetch():
@@ -761,8 +791,8 @@ class IBKRWebAPIBroker:
                 # The client order id we sent, if the row carries it: it
                 # tells our order from another one for the same ticker.
                 "coid": str(o.get("order_ref") or o.get("orderRef")
-                            or o.get("cOID") or ""),  # VERIFY: key name
-                "ticker": self._ticker_from_position(o),
+                            or o.get("cOID") or ""),
+                "ticker": self._row_ticker(o),
                 "side": (o.get("side") or "").upper(),
                 "shares": total,
                 "status": o.get("status") or o.get("order_status") or "",
