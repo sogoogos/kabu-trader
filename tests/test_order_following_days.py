@@ -266,6 +266,15 @@ def run_day(i, mode, behaved=False):
         for day in range(days):
             start = DAY + timedelta(days=day)
             if day:
+                # Every order is sent with TIF DAY: what the exchange had
+                # during the day has ended by the morning, and here that
+                # goes for an order sent after the made-up close below as
+                # well. An order that reaches the broker after the real
+                # close is another matter: it is held and works the next
+                # morning. Those are left out of these days on purpose and
+                # stand in tests/test_twin_refusal.py by name, with the gap
+                # they still have.
+                sim.settle()
                 sim.restart()                    # the next morning: a new session
             steps = rng.choice([6, 12, 20])
             for step in range(steps + 10):
