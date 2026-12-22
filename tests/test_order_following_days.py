@@ -71,6 +71,7 @@ class Sim:
         self.placed = []
         self.session = 0
         self.n = 0
+        self.left = []            # the rows refused twins left in the order list
         self.twins = 0            # a second order arrived while one of the ticker was open
         self.unanswered_again = 0 # a SELL sent again under a used client order id got no answer either
         self.oversold = 0         # a SELL for more than the broker held arrived
@@ -95,9 +96,12 @@ class Sim:
         if behaved:
             # Every read answers, and a fill is in the executions at once.
             # As at IBKR, the status of an order that ended in an earlier
-            # session reads "not found".
+            # session reads "not found", the rows of the order list carry
+            # the client order id, and an id stays taken once its order has
+            # ended (seen 2026-12-18, 12-21 and 12-22).
             self.status_any_session, self.p_list_fails, self.p_status_fails = False, 0.0, 0.0
             self.lag, self.p_executions_fail = 0, 0.0
+            self.list_has_coid, self.reuse_ok = True, False
         if mode == "absent":
             self.get_executions = None
 
@@ -148,6 +152,11 @@ class Sim:
         used = coid or "kt-%d" % self.n
         if coid and any(o["coid"] == coid and (o["status"] in OPEN or not self.reuse_ok)
                         for o in self.orders.values()):
+            # The refusal leaves a row in this session's order list: Inactive,
+            # the same client order id, an id of its own that cannot be read
+            # (seen on the live account, 2026-12-22).
+            self.left.append({"id": "L%d" % (len(self.left) + 1), "coid": coid, "ticker": ticker,
+                              "side": side, "shares": int(shares), "session": self.session})
             raise OrderOutcomeUnknown("order id %s is already known" % coid, coid=coid, exists=True)
         r = rng.random()
         if r < 0.07:
@@ -192,6 +201,12 @@ class Sim:
                              "status": o["status"], "filled": o["filled"],
                              "remaining": o["shares"] - o["filled"],
                              "avg_fill_price": o["value"] / o["filled"] if o["filled"] else 0.0})
+        for row in self.left:
+            if row["session"] == self.session:
+                rows.append({"order_id": row["id"], "coid": row["coid"] if self.list_has_coid else "",
+                             "ticker": row["ticker"], "side": row["side"], "shares": row["shares"],
+                             "status": "Inactive", "filled": 0, "remaining": row["shares"],
+                             "avg_fill_price": 0.0})
         return rows
 
     def get_order_status(self, order_id):
@@ -354,11 +369,15 @@ class SimulatedDaysTests(unittest.TestCase):
                 self.assertEqual(sum(f["twins"] for f in facts), 0)
                 self.assertEqual(sum(f["oversold"] for f in facts), 0)
 
-    def test_executions_that_show_nothing_change_nothing(self):
+    def test_executions_that_show_nothing_change_one_thing(self):
         # An adapter without the call and one that answers with no rows:
         # the same orders, trades, alert subjects, ledger and printed lines,
-        # but for one sentence in the alert that gives an order up.
+        # but for one sentence in the alert that gives an order up. And
+        # for one decision: a SELL whose client order id the broker said is
+        # taken is given up for a new one only when the executions were
+        # read and show nothing under the id. Without the call it is kept.
         said = "The executions do not show it either"
+        new_sell = "ended unfilled at the broker, sending a new one"
 
         def without_the_sentence(record):
             return [[x[0], x[1].replace(f" {said}.", "").replace(f". {said}", "")]
@@ -366,9 +385,31 @@ class SimulatedDaysTests(unittest.TestCase):
 
         with_call = [r for r, _ in self.days("empty")]
         without = [r for r, _ in self.days("absent")]
+        same = 0
+        for day, (a, b) in enumerate(zip(with_call, without)):
+            self.assertNotIn(new_sell, str(b))
+            a = without_the_sentence(a)
+            if a == b:
+                self.assertNotIn(new_sell, str(a))
+                same += 1
+                continue
+            # The day parts at that decision and nowhere before it: the
+            # printed lines are the same up to a look that counts with the
+            # call and cannot without it. (From there on the made-up broker
+            # is asked a different number of times, which moves its random
+            # numbers: the rest of such a day is another day.)
+            self.assertIn(new_sell, str(a), day)
+            said_a, said_b = (next(x[1] for x in r if x[0] == "printed").splitlines()
+                              for r in (a, b))
+            first = next(i for i, (x, y) in enumerate(zip(said_a, said_b)) if x != y)
+            self.assertIn("is not in the broker's order list (look 1/2)", said_a[first], day)
+            self.assertNotIn("(look ", said_b[first], day)
         self.assertNotEqual(with_call, without)              # the sentence is there
-        self.assertEqual([without_the_sentence(r) for r in with_call], without)
         self.assertNotIn(said, str(without))
+        self.assertEqual((len(with_call), len(without)), (DAYS, DAYS))
+        self.assertGreater(same, DAYS * 9 // 10)
+        # Whether these days contain the decision at all is not asserted
+        # (one of them does today): tests/test_twin_refusal.py has it by name.
 
     def test_the_days_repeat(self):
         with mock.patch.object(ledger_module.time, "sleep"):

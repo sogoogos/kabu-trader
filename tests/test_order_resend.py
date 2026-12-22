@@ -59,6 +59,10 @@ CFG = {"initial_capital": 1000000, "commission_rate": 0.00088, "commission_min":
 FILLED = {"order_id": "2", "status": "Filled", "filled_shares": 100, "avg_fill_price": 900.0}
 LOST = OrderOutcomeUnknown("TimeoutError: Reached max retries (3) for POST orders",
                            coid="kt-1-100")
+# From an adapter that sends no client order id: such an order can only be
+# looked for by ticker, side and size. One that was sent under an id is
+# only ever a row under that id (the rows of our orders carry it).
+LOST_NO_ID = OrderOutcomeUnknown("TimeoutError: Reached max retries (3) for POST orders")
 
 
 def at(minute, day="2026-12-10"):
@@ -375,7 +379,7 @@ class LostSellReplyTests(_Case):
         self.assertIs(saved["pending_orders"]["7203.T"]["unconfirmed"], True)
 
     def test_without_client_order_ids_ticker_and_side_decide(self):
-        b = Broker(place=LOST)
+        b = Broker(place=LOST_NO_ID)
         t = self.trader(b)
         self.stop(t, 0)
         b.orders = [row("5", side="BUY", coid=""), row("6", ticker="6758.T", coid=""),
@@ -439,7 +443,9 @@ class LostSellReplyTests(_Case):
         self.tick(t, 2)                      # dropped; the replacement cannot be sized
         self.tick(t, 3)
         self.assertEqual(len(b.placed), 1)
-        self.assertEqual(t._resend, {"7203.T": {"coid": "kt-1-100", "day": "2026-12-10"}})
+        self.assertEqual(t._resend, {"7203.T": {
+            "coid": "kt-1-100", "day": "2026-12-10",
+            "first": {"shares": 100, "signal_price": 900.0}}})
         self.assertIn("positions could not be read", self.out.getvalue())
         b.fresh_error = None
         trades = self.tick(t, 4)
@@ -450,11 +456,13 @@ class LostSellReplyTests(_Case):
         "ExternalBrokerError: Order couldn't be submitted: Local order ID=kt-1-100 "
         "already exists", coid="kt-1-100", exists=True)
 
-    def test_a_twin_refused_by_its_id_proves_the_first_order_exists(self):
-        # The first order is working and the list does not show it. The
-        # replacement carries its client order id and the broker refuses a
-        # second order under it: the first one is there. It is not looked
-        # for and sent again every two minutes; it stays tracked.
+    def test_a_twin_refused_by_its_id_says_the_first_order_reached_the_broker(self):
+        # The replacement carries the client order id of the first order
+        # and the broker refuses a second order under it: the id is taken,
+        # so the first order reached the broker. It is that order that is
+        # tracked from here on. The list shows nothing under the id (not
+        # even the row a refusal leaves), so nothing is concluded from it:
+        # no look counts, nothing more is sent, it stays tracked.
         b = Broker(place=[LOST, self.TWIN])
         t = self.trader(b)
         self.stop(t, 0)
@@ -469,15 +477,22 @@ class LostSellReplyTests(_Case):
             self.tick(t, i)
         self.assertEqual(len(b.placed), 2)                   # nothing more is sent
         self.assertIn("7203.T", t.pending_orders)
+        self.assertNotIn("coid_shared", t.pending_orders["7203.T"])
         self.assertEqual(self.subjects(), [
             "[kabu-trader] Live SELL not confirmed: 7203.T",
             "[kabu-trader] Live SELL was not placed, sending again: 7203.T",
-            "[kabu-trader] Live SELL is at the broker, not in its order list: 7203.T",
+            "[kabu-trader] Live SELL reached the broker, looking for it: 7203.T",
+            "[kabu-trader] Live SELL order cannot be looked for: 7203.T",
         ])
         body = self.alerts()[2][1]
         self.assertIn("refused a second order under the client order id", body)
-        self.assertIn("It is not sent again.", body)
+        self.assertIn("that id is taken, so the first order reached the broker", body)
+        self.assertIn("It may be working, filled or ended.", body)
         self.assertNotIn("retried on every check", body)
+        body = self.alerts()[3][1]
+        self.assertIn("the broker's order list shows nothing to go by under its client order "
+                      "id, although the broker said that id is taken", body)
+        self.assertIn("its stop included", body)
 
     def test_once_the_list_shows_it_the_order_is_followed(self):
         b = Broker(place=[LOST, self.TWIN])
@@ -525,7 +540,8 @@ class LostSellReplyTests(_Case):
                 self.stop(t, 0)
                 self.tick(t, 1)
                 self.tick(t, 2)              # replacement refused
-                self.assertEqual(t._resend, {"7203.T": {"coid": "", "day": "2026-12-10"}})
+                self.assertEqual(t._resend, {"7203.T": {
+                    "coid": "", "day": "2026-12-10", "first": None}})
                 b.cached = {"7203.T": 100}
                 reads = b.fresh_reads
                 trades = self.tick(t, 3)
@@ -574,7 +590,7 @@ class LostSellReplyTests(_Case):
         # No client order ids in the list. An earlier SELL of the day was
         # cancelled after 50 of 100; this order is for the other 50 and is
         # not listed. The old row used to be "found" and its 50 booked again.
-        b = Broker(place=LOST, positions={"7203.T": 50})
+        b = Broker(place=LOST_NO_ID, positions={"7203.T": 50})
         t = self.trader(b)
         t.positions["7203.T"].shares = 50
         self.stop(t, 0)
@@ -603,7 +619,7 @@ class LostSellReplyTests(_Case):
         ]
         for rows, found in cases:
             with self.subTest(rows=rows):
-                b = Broker(place=LOST)
+                b = Broker(place=LOST_NO_ID)
                 t = self.trader(b)
                 self.stop(t, 0)
                 b.orders = rows
@@ -612,7 +628,7 @@ class LostSellReplyTests(_Case):
 
     def test_a_sell_that_filled_at_once_is_booked_from_a_list_without_ids(self):
         # The usual course of a market order whose reply was lost.
-        b = Broker(place=LOST)
+        b = Broker(place=LOST_NO_ID)
         t = self.trader(b)
         self.stop(t, 0)
         b.positions = {}
@@ -637,7 +653,7 @@ class LostSellReplyTests(_Case):
         ]
         for trade, found in cases:
             with self.subTest(trade=trade):
-                b = Broker(place=LOST)
+                b = Broker(place=LOST_NO_ID)
                 t = self.trader(b)
                 t.trade_log.append(trade)
                 self.stop(t, 0)
@@ -799,7 +815,7 @@ class LostBuyReplyTests(_Case):
         self.assertEqual(t.pending_orders, {})
 
     def test_a_buy_that_filled_at_once_is_booked_from_a_list_without_ids(self):
-        b = Broker(place=LOST)
+        b = Broker(place=LOST_NO_ID)
         t = self.trader(b, held=False)
         self.buy(t, 0)
         b.orders = [row("4", side="BUY", status="Filled", ticker="6758.T", coid="")]
