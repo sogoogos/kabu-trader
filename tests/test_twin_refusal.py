@@ -496,6 +496,42 @@ class RowsThatAreNotOursTests(_Twin):
                 self.assertEqual(t.pending_orders[T]["order_id"], "")
                 self.assertNotIn("Live SELL order found at the broker: 7203.T", self.titles())
 
+    def test_a_sell_placed_by_hand_does_not_hold_the_replacement_back(self):
+        # As before this change, and as the first SELL, which reads no list
+        # at all: an order somebody placed by hand is not the bot's
+        # business. The lost SELL never arrived; after its looks it is sent
+        # again under its id, and the broker takes it.
+        b, t = self.start(["lost", "fill"])
+        rows = b.get_orders
+        b.get_orders = lambda: rows() + [dict(self.HAND)]
+        self.stop(t, 0)
+        trades = self.run_to(t, 1, 4)
+        self.assertEqual([(x["action"], x["shares"]) for x in trades], [("SELL", 100)])
+        self.assertEqual([r["coid"] for r in b.requests], ["kt-1-100", "kt-1-100"])
+
+    def test_our_own_order_on_a_row_without_the_id(self):
+        # Not seen, and against what was seen: a list whose rows do not
+        # carry the ids. The first order works and is not found. It is
+        # given up after its looks, but the replacement under its id is
+        # refused (the id is taken), and from there nothing is sent beside
+        # a SELL the list shows alive. Its fill is booked from the
+        # executions.
+        b, t = self.start(["arrives", "fill"], shares=300)
+        self.stop(t, 0)
+        first = b.orders[0]
+        rows = b.get_orders
+        b.get_orders = lambda: [dict(r, coid="") if r["order_id"] == "A1" else r for r in rows()]
+        self.assertEqual(self.run_to(t, 1, 30), [])
+        self.assertEqual([(r["coid"], r["taken"]) for r in b.requests],
+                         [("kt-1-100", True), ("kt-1-100", False)])
+        self.assertIs(t.pending_orders[T]["exists"], True)
+        self.never_two_at_once(b)
+        b.fill(first)
+        trades = self.run_to(t, 31, 33)
+        self.assertEqual(sum(x["shares"] for x in trades), 300)
+        self.assertEqual((t.positions, t.pending_orders, b.positions[T]), ({}, {}, 0))
+        self.assertEqual(len(b.requests), 2)
+
     def test_nor_a_buy(self):
         b, t = self.start(["lost"])
         rows = b.get_orders
@@ -823,6 +859,49 @@ class WhyNothingIsConcludedTests(_Twin):
                               "remaining": 300, "avg_fill_price": 0.0}])
         self.assertIn("shows row(s) under its client order id that cannot be taken for the "
                       "order: another size, or more than one that has not ended", body)
+
+
+class HeldOverNightTests(_Twin):
+    """A SELL that reaches the broker after the close is held and works the
+    next morning (an order sent seconds before the end, say; the test order
+    of 2026-12-21 was taken and held outside trading hours). Its reply was
+    lost, and nothing could be looked up that evening."""
+
+    def evening(self):
+        b, t = self.start(["arrives", "work"])
+        self.stop(t, 329)                    # 15:29; the reply is lost
+        b.list_error = RuntimeError("503")   # no list that evening: no look counts
+        self.assertEqual(self.run_to(t, 330, 340), [])
+        self.assertIs(t.pending_orders[T]["unconfirmed"], True)
+        b.list_error = None
+        return b, t, b.orders[0]
+
+    def test_found_under_its_id_the_next_morning_it_is_followed(self):
+        b, t, first = self.evening()
+        self.assertEqual(self.run_to(t, -60, -50, day="2026-12-11"), [])
+        self.assertEqual(t.pending_orders[T]["order_id"], "A1")
+        self.assertEqual(len(b.requests), 1)
+        b.fill(first)
+        trades = self.tick(t, -49, day="2026-12-11")
+        self.assertEqual([(x["action"], x["shares"]) for x in trades], [("SELL", 100)])
+        self.assertEqual((t.positions, t.pending_orders), ({}, {}))
+        self.never_two_at_once(b)
+
+    def test_GAP_missing_from_the_first_morning_list_it_is_given_up_at_once(self):
+        # Written down, not solved, and the same in the code before this
+        # change: on its own day an order whose reply was lost gets its
+        # looks, half a minute apart. The morning after, one list that
+        # does not show it is enough to give it up (_resolve_past_day), and
+        # the next SELL is an ordinary one under a new id, which the broker
+        # cannot refuse as a twin. It is taken beside the first order.
+        b, t, first = self.evening()
+        first["hidden"] = True               # the morning's first list does not have it yet
+        self.tick(t, -60, day="2026-12-11")
+        first["hidden"] = False
+        self.assertNotIn("A1", [o.get("order_id") for o in t.pending_orders.values()])
+        self.assertEqual(len(b.requests), 2)
+        self.assertEqual((b.requests[1]["coid"], b.requests[1]["taken"], b.requests[1]["working_beside"]),
+                         ("kt-1-200", True, 1))
 
 
 class Issue77Tests(_Twin):
