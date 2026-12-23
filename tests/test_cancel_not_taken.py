@@ -467,14 +467,22 @@ class TakenButStillWorkingTests(_Case):
         self.assertEqual(len(b.cancels), 1)
         self.assertEqual(self.alerts(), [])
 
-    def test_an_order_of_an_earlier_day_is_resolved_not_asked_again(self):
+    def test_an_order_of_an_earlier_day_is_given_up_after_two_lists(self):
+        # Since #84 an order of an earlier day is not given up on one list
+        # that does not show it: it may be held and working. So it is still
+        # tracked at the first check of the next day, and its cancel is
+        # asked again like that of any order that has not ended. The second
+        # list, half a minute later, ends it, and the SELL goes out.
         b, t = self.start()
         self.check(b, t, 0)
-        b.now = "2026-12-11 09:00:00"
         b.held[T] = 100
+        b.now = "2026-12-11 09:00:00"
+        self.assertEqual(t.check_stop_loss_take_profit({T: 900.0}, b.now), [])
+        self.assertEqual(len(b.cancels), 2)
+        b.now = "2026-12-11 09:00:30"
         (trade,) = t.check_stop_loss_take_profit({T: 900.0}, b.now)
         self.assertEqual(trade["action"], "SELL")
-        self.assertEqual(len(b.cancels), 1)
+        self.assertEqual(len(b.cancels), 2)
 
 
 class _FakeResult:
