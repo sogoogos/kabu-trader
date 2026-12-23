@@ -571,7 +571,7 @@ class LostSellReplyTests(_Case):
         self.assertEqual([o.get("coid") for o in b.placed], [None, "kt-1-100", None])
         self.assertEqual(b.fresh_reads, reads)
 
-    def test_the_next_day_it_is_an_order_of_its_own(self):
+    def _dropped_and_not_replaced_that_day(self):
         b = Broker(place=[LOST, FILLED])
         t = self.trader(b)
         self.stop(t, 0)
@@ -580,12 +580,51 @@ class LostSellReplyTests(_Case):
         self.tick(t, 2)                      # dropped, replacement not possible today
         b.fresh_error = None
         b.cached = {"7203.T": 100}
+        return b, t
+
+    def test_the_next_day_it_is_still_a_replacement(self):
+        # Issue #84. It used to be an order of its own the next day: a new
+        # client order id and the usual positions read. But the first order
+        # may have reached the broker after the close, where it is held and
+        # works in the next session, and only a SELL under its id is
+        # refused by the broker then.
+        b, t = self._dropped_and_not_replaced_that_day()
         reads = b.fresh_reads
         trades = self.tick(t, 0, day="2026-12-11")
         self.assertEqual([x["action"] for x in trades], ["SELL"])
-        self.assertNotIn("coid", b.placed[1])            # a new client order id
-        self.assertEqual(b.fresh_reads, reads)            # and the usual positions read
+        self.assertEqual(b.placed[1]["coid"], "kt-1-100")     # the same id
+        self.assertEqual(b.fresh_reads, reads + 1)            # the uncached read
         self.assertEqual(t._resend, {})
+
+    def test_once_a_session_has_passed_it_is_an_order_of_its_own(self):
+        # An order can only be held for the session after its own: the day
+        # after that one (here a Saturday, with Friday's session over) the
+        # SELL is an ordinary one. And when the clock went back.
+        for day in ("2026-12-12", "2026-12-14", "2026-12-21", "2027-03-01", "2026-12-09"):
+            with self.subTest(day=day):
+                b, t = self._dropped_and_not_replaced_that_day()
+                reads = b.fresh_reads
+                trades = self.tick(t, 0, day=day)
+                self.assertEqual([x["action"] for x in trades], ["SELL"])
+                self.assertNotIn("coid", b.placed[1])            # a new client order id
+                self.assertEqual(b.fresh_reads, reads)            # and the usual positions read
+                self.assertEqual(t._resend, {})
+
+    def test_an_entry_without_an_id_is_for_its_own_day_only(self):
+        # The order under the id is known to have ended: the day after
+        # there is nothing of it left to mind.
+        b = Broker(place=[LOST, RuntimeError("HTTP 400: rejected"), FILLED])
+        t = self.trader(b)
+        self.stop(t, 0)
+        self.tick(t, 1)
+        self.tick(t, 2)                      # the replacement is refused for a reason of its own
+        self.assertEqual(t._resend["7203.T"]["coid"], "")
+        b.cached = {"7203.T": 100}
+        reads = b.fresh_reads
+        trades = self.stop(t, 0, day="2026-12-11")
+        self.assertEqual([x["action"] for x in trades], ["SELL"])
+        self.assertNotIn("coid", b.placed[2])
+        self.assertEqual(b.fresh_reads, reads)
 
     def test_an_ended_order_of_the_same_day_is_not_taken_for_it(self):
         # No client order ids in the list. An earlier SELL of the day was
@@ -738,6 +777,10 @@ class LostSellReplyTests(_Case):
                                  "status": "Filled", "filled": 100, "avg_fill_price": 1.0}]
         trades = t.poll_pending_orders(at(0, "2026-12-11"))
         self.assertEqual(trades, [])
+        # Two lists before it is given up (issue #84); on neither is that
+        # row taken for it.
+        self.assertIn("7203.T", t.pending_orders)
+        self.assertEqual(t.poll_pending_orders(at(1, "2026-12-11")), [])
         self.assertIn("7203.T", t.positions)                 # nothing booked at 1.0
         self.assertEqual(t.pending_orders, {})
         self.assertIn("[kabu-trader] Live SELL order status unknown: 7203.T", self.subjects())
@@ -833,7 +876,11 @@ class LostBuyReplyTests(_Case):
         self.buy(t, 0)
         for i in (1, 2):
             t.poll_pending_orders(at(i))
+        # Two looks the next day too (issue #84), then it is given up.
         t.poll_pending_orders(at(0, "2026-12-11"))
+        self.assertIn("6758.T", t.pending_orders)
+        self.assertNotIn("[kabu-trader] Live BUY order status unknown: 6758.T", self.subjects())
+        t.poll_pending_orders(at(1, "2026-12-11"))
         self.assertEqual(t.pending_orders, {})
         self.assertIn("[kabu-trader] Live BUY order status unknown: 6758.T", self.subjects())
         b.place = dict(FILLED)

@@ -526,6 +526,7 @@ def _open_ledger(backtest_cfg: dict, monitor, state_dir, live_broker,
     once a minute: nothing manages the open positions and nobody is told.
     So alert (rate-limited like the broker start-up alerts) and exit non-zero.
     """
+    from .market_calendar import is_trading_day
     from .paper_trader import LedgerError, PaperTrader
 
     marker = Path(marker_dir) / LEDGER_MARKER
@@ -537,6 +538,9 @@ def _open_ledger(backtest_cfg: dict, monitor, state_dir, live_broker,
             order_gate=(monitor._order_block_reason if live_broker is not None else None),
             # Paper ledgers too: a split looks the same to them.
             corp_action_lookup=getattr(monitor, "fresh_corporate_actions", None),
+            # The exchange's calendar, for what holds until the next session.
+            trading_day=((lambda day: is_trading_day(name, day))
+                         if live_broker is not None else None),
         )
     except LedgerError as e:
         console.print(f"[bold red]Ledger unusable: {e}[/bold red]")

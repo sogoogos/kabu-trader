@@ -245,8 +245,15 @@ class SellWorkingOrderTests(unittest.TestCase):
             self.assertEqual(t.poll_pending_orders("2026-12-10 10:30:00"), [])
             self.assertIn("7203.T", t.pending_orders)
             notify.assert_not_called()
-            # A DAY order from an earlier session cannot still be working.
+            # A DAY order from an earlier session cannot still be working,
+            # unless it reached the broker after the close: two lists without
+            # it, half a minute apart (issue #84).
             self.assertEqual(t.poll_pending_orders("2026-12-11 08:00:00"), [])
+            self.assertIn("7203.T", t.pending_orders)
+            notify.assert_not_called()
+            self.assertEqual(t.poll_pending_orders("2026-12-11 08:00:29"), [])
+            self.assertIn("7203.T", t.pending_orders)        # within the half minute: one look
+            self.assertEqual(t.poll_pending_orders("2026-12-11 08:00:30"), [])
             self.assertEqual(t.pending_orders, {})
             self.assertEqual(t.positions["7203.T"].shares, 100)
             notify.assert_called_once()
@@ -567,7 +574,12 @@ class ReviewRound2Tests(unittest.TestCase):
             self.assertIn("7203.T", t.pending_orders)
             notify.reset_mock()
             # Next day: the broker's list no longer has it -> dropped, alerted.
+            # After two lists half a minute apart (issue #84): an order held
+            # overnight may be missing from the first list of a session.
             t.poll_pending_orders("2026-12-11 09:00:30")
+            self.assertIn("7203.T", t.pending_orders)
+            notify.assert_not_called()
+            t.poll_pending_orders("2026-12-11 09:01:00")
             self.assertEqual(t.pending_orders, {})
             notify.assert_called_once()
             self.assertIn("no longer in the broker's order list", notify.call_args.args[1])

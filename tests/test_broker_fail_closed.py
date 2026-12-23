@@ -337,12 +337,18 @@ class CmdMonitorTests(_CmdMonitorCase):
         trader = self.monitor.paper_trader
         self.assertEqual(trader._notify_cb, self.monitor._notify)
         self.assertEqual(trader._order_gate, self.monitor._order_block_reason)
+        # And the exchange's calendar (the monitor's market is JP): the
+        # year-end break is no trading day, though a weekday.
+        from datetime import date
+        self.assertEqual([trader._trading_day(date(2026, 12, d)) for d in (30, 31)],
+                         [True, False])
 
     def test_a_plain_paper_ledger_gets_neither_alerts_nor_a_session_gate(self):
         self._run({"enabled": False})
         trader = self.monitor.paper_trader
         self.assertIsNone(trader._notify_cb)
         self.assertIsNone(trader._order_gate)
+        self.assertIsNone(trader._trading_day)
 
 
 class LedgerUnusableTests(_CmdMonitorCase):
