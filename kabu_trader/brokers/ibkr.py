@@ -245,7 +245,10 @@ class IBKRBroker:
         self._ensure()
         with self._lock:
             for trade in self._ib.openTrades():
-                if trade.order.orderId == order_id:
+                # The ledger keeps order ids as text (as get_order_status
+                # compares them): an int against it never matched, and
+                # every cancel answered False.
+                if str(trade.order.orderId) == str(order_id):
                     self._ib.cancelOrder(trade.order)
                     return True
         return False

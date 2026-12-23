@@ -207,6 +207,13 @@ _BROKER_TERMINAL_STATUSES = {"filled", "cancelled", "apicancelled", "inactive", 
 # leaving the SELL to a later cycle.
 _CANCEL_CONFIRM_POLLS = 6
 _CANCEL_CONFIRM_INTERVAL = 0.5
+# The broker's reply to a cancel says that the request was taken, not that
+# the order was cancelled. If the order has still not ended this many seconds
+# after the cancel was asked, it is asked once more and an alert goes out;
+# after each request the wait doubles (1, 2, 4, 8 ... minutes after the
+# request before, so 1, 3, 7, 15 ... minutes after the first one while an
+# exit stays due), so a cancel that never takes is not asked every cycle.
+_CANCEL_AGAIN_AFTER_S = 60
 # A tracked order from an earlier trading day that the broker does not report
 # as ended is checked against the broker's order list; after this many polls
 # in a row where neither the status nor the list can be read, tracking stops.
@@ -416,6 +423,11 @@ class PaperTrader:
         # ticker -> when the order list was last read for a tracked order
         # whose status could not be read by its id (_listed_row).
         self._listed_at: Dict[str, str] = {}
+        # ticker -> the status the last poll of its tracked order read ("" if
+        # none could be read). For _cancel_working_buy, which asks for a
+        # cancel again only of an order the broker does not report as being
+        # cancelled. In memory only.
+        self._status_seen: Dict[str, str] = {}
         # ticker -> when the executions were last read for its lost-reply
         # order while the order list could not be (_executions_due).
         self._executions_at: Dict[str, str] = {}
@@ -2434,6 +2446,7 @@ class PaperTrader:
                 status = row_status
                 print(f"{label}: status unavailable ({err or 'empty reply'}); the "
                       f"broker's order list shows it {status}")
+        self._status_seen[ticker] = status
         if status:
             if status.lower() == "filled" and cum == 0:
                 cum = order["shares"]  # Filled means fully filled (see place_order)
@@ -3472,9 +3485,49 @@ class PaperTrader:
         A stop / exit on a partly filled position used to be blocked until
         the BUY ended on its own (an alert came only after
         pending_order_alert_minutes).
+
+        The cancel counts as asked only when the broker took the request:
+        an adapter that answers False (or nothing) is treated like one that
+        raises. That used to be recorded as asked, and it was then never
+        asked again, without the alert below.
+
+        A request the broker took is not a cancelled order either. While
+        the order has not ended, the request is made again 1, 2, 4, 8 ...
+        minutes after the one before (_cancel_again_due), with one alert
+        at the first of these. Not while the broker reports the cancel as
+        pending: it has the request, and the alert alone goes out. A
+        request made again counts whatever its answer: the next one comes
+        as much later after a refusal as after an acknowledgement. (An
+        order that ended in another brokerage session has no status to
+        read and is no order to cancel, HTTP 400, seen 2026-12-22; it is
+        ended by the order list or the executions, see _poll_order.)
         """
         label = f"Live BUY order {order.get('order_id') or '(no id)'} for {ticker}"
-        if not order.get("cancel_requested_at"):
+        asked = order.get("cancel_requested_at")
+        again, status = False, ""
+        if asked and self._cancel_again_due(order, timestamp):
+            # What the broker says of the order now: nothing more is asked
+            # of one that has ended meanwhile.
+            self._status_seen.pop(ticker, None)
+            _, changed = self._poll_order(ticker, order, timestamp)
+            if changed:
+                self._save_soft()
+            if ticker not in self.pending_orders:
+                return True
+            status = self._status_seen.get(ticker) or ""
+            again = status.lower() != "pendingcancel"
+            if not again and not order.get("cancel_alerted"):
+                order["cancel_alerted"] = True
+                self._save_soft()
+                self._alert_live(
+                    f"Live exit blocked by a working BUY: {ticker}",
+                    f"{reason} SELL for {ticker} is held: the cancel of {label} "
+                    f"({order['filled']}/{order['shares']} filled) was asked at "
+                    f"{asked} and the broker still reports it as pending "
+                    f"({status}). It is not asked again while that is so. Check "
+                    f"the order at the broker; the SELL goes out once the BUY "
+                    f"has ended.")
+        if not asked or again:
             if self.broker_readonly:
                 # Configured state, not a cancel failure: no alert, and
                 # cancel_alerted stays unset, so a real failure after
@@ -3485,26 +3538,65 @@ class PaperTrader:
             if not order.get("order_id"):
                 self._adopt_order_id(ticker, order)
                 order.pop("listed", None)       # for _poll_order only; not to be saved
+            if again:
+                order["cancel_requests"] = self._cancel_requests(order) + 1
+                order["cancel_asked_again_at"] = timestamp
             try:
                 if not order.get("order_id"):
                     raise RuntimeError("no order id to cancel")
-                self.live_broker.cancel_order(order["order_id"])
+                if not self.live_broker.cancel_order(order["order_id"]):
+                    raise RuntimeError("the broker did not take the cancel request")
             except Exception as e:
-                print(f"{reason} for {ticker}: could not cancel {label}: {e}")
-                if not order.get("cancel_alerted"):
-                    order["cancel_alerted"] = True
+                if again:
+                    print(f"{reason} for {ticker}: {label} has not ended (status "
+                          f"{status or 'unavailable'}) although its cancel was asked "
+                          f"at {asked}; asking again (request "
+                          f"{order['cancel_requests']}) failed: {e}")
+                    detail = (f"the cancel of {label} ({order['filled']}/"
+                              f"{order['shares']} filled) was asked at {asked}, the "
+                              f"order has not been seen to end (status "
+                              f"{status or 'unavailable'}), and asking again failed "
+                              f"({e}). Check the order at the broker and cancel it "
+                              f"there if it is working")
+                else:
+                    print(f"{reason} for {ticker}: could not cancel {label}: {e}")
+                    detail = (f"{label} ({order['filled']}/{order['shares']} filled) "
+                              f"is still working and could not be cancelled ({e}). "
+                              f"Cancel it at the broker")
+                # (A count that is not saved here is saved when the exit
+                # check ends.)
+                first_alert = not order.get("cancel_alerted")
+                order["cancel_alerted"] = True
+                if first_alert:
                     self._save_soft()
                     self._alert_live(
                         f"Live exit blocked by a working BUY: {ticker}",
-                        f"{reason} SELL for {ticker} is held: {label} "
-                        f"({order['filled']}/{order['shares']} filled) is still "
-                        f"working and could not be cancelled ({e}). Cancel it at "
-                        f"the broker; the SELL goes out once the BUY has ended.")
+                        f"{reason} SELL for {ticker} is held: {detail}; the SELL "
+                        f"goes out once the BUY has ended.", echo=not again)
                 return False
-            order["cancel_requested_at"] = timestamp
-            print(f"{reason} for {ticker}: cancelling the unfilled rest of {label} "
-                  f"({order['filled']}/{order['shares']} filled) before selling")
-            self._save_soft()
+            if again:
+                print(f"{reason} for {ticker}: {label} has not ended (status "
+                      f"{status or 'unavailable'}) although its cancel was asked "
+                      f"at {asked}; asked again (request "
+                      f"{order['cancel_requests']})")
+                first_alert = not order.get("cancel_alerted")
+                order["cancel_alerted"] = True
+                self._save_soft()
+                if first_alert:
+                    self._alert_live(
+                        f"Live exit blocked by a working BUY: {ticker}",
+                        f"{reason} SELL for {ticker} is held: the cancel of {label} "
+                        f"({order['filled']}/{order['shares']} filled) was asked at "
+                        f"{asked}, the broker took the request, and the order has "
+                        f"still not ended (status {status or 'unavailable'}). The "
+                        f"cancel was asked again and will be a few more times, "
+                        f"further apart. Cancel it at the broker if it stays; the "
+                        f"SELL goes out once the BUY has ended.", echo=False)
+            else:
+                order["cancel_requested_at"] = timestamp
+                print(f"{reason} for {ticker}: cancelling the unfilled rest of {label} "
+                      f"({order['filled']}/{order['shares']} filled) before selling")
+                self._save_soft()
         for attempt in range(_CANCEL_CONFIRM_POLLS):
             if attempt:
                 time.sleep(_CANCEL_CONFIRM_INTERVAL)
@@ -3516,6 +3608,33 @@ class PaperTrader:
         print(f"{reason} for {ticker}: cancel of {label} not confirmed yet; "
               f"SELL on a later cycle")
         return False
+
+    @staticmethod
+    def _cancel_requests(order: dict) -> int:
+        """How many cancel requests have been made for a tracked order whose
+        cancel the broker took once: that first one, and every one made
+        again since, whatever its answer (one, for an order saved before
+        the requests were counted)."""
+        try:
+            return max(1, int(order.get("cancel_requests") or 1))
+        except (TypeError, ValueError, OverflowError):
+            return 1
+
+    def _cancel_again_due(self, order: dict, timestamp: str) -> bool:
+        """True when a cancel that was asked should be asked again: the
+        order is still tracked _CANCEL_AGAIN_AFTER_S x 2^(n - 1) seconds
+        after the last request, n being the requests made so far
+        (_cancel_requests). Counted from the last request, not the first:
+        an exit that is due again after a long pause asks once and waits,
+        instead of catching up on every check. False when either time
+        cannot be read."""
+        asked = order.get("cancel_asked_again_at") or order.get("cancel_requested_at")
+        last = self._parse_timestamp(asked) if isinstance(asked, str) else None
+        now = self._parse_timestamp(timestamp)
+        if last is None or now is None:
+            return False
+        n = min(self._cancel_requests(order), 16)
+        return (now - last).total_seconds() >= _CANCEL_AGAIN_AFTER_S * 2 ** (n - 1)
 
     def _alert_if_stale(self, ticker: str, order: dict, label: str,
                         timestamp: str) -> bool:

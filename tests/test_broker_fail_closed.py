@@ -656,7 +656,8 @@ class WebApiReadonlyTests(unittest.TestCase):
         client.order_status.return_value = _FakeResult(
             {"order_status": "Filled", "cum_fill": "100.0",
              "average_price": "3000.0"})
-        client.cancel_order.return_value = _FakeResult({"msg": "ok"})
+        client.cancel_order.return_value = _FakeResult(
+            {"msg": "Request was submitted", "order_id": 1})
         b._client = client
         b._ensure_brokerage_session = lambda c=None: None
         b._conid_cache["7203.T"] = 123
