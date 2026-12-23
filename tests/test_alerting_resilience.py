@@ -114,6 +114,7 @@ class Broker:
         self.cancelled.append(str(order_id))
         self.status[str(order_id)] = {"status": "Cancelled", "filled_shares":
                                       self.status.get(str(order_id), {}).get("filled_shares", 0)}
+        return True     # the broker took the request (issue #80: the answer is read)
 
     def get_orders(self):
         return []
@@ -641,7 +642,8 @@ class SaveFailingTests(_LedgerCase):
     def test_cancel_not_confirmed_yet_waits_without_raising(self):
         b = Broker()
         t = self._partly_filled_buy(b)
-        b.cancel_order = lambda order_id: b.cancelled.append(str(order_id))  # no status change
+        # Taken by the broker, no status change.
+        b.cancel_order = lambda order_id: b.cancelled.append(str(order_id)) or True
         with self._no_disk(), mock.patch("kabu_trader.paper_trader.time.sleep"):
             self.assertEqual(self.stop_check(t, 1), [])
         self.assertEqual(b.cancelled, ["9"])
