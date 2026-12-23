@@ -568,7 +568,11 @@ class PartFilledInTheExecutionsTests(_Case):
         for minute in (1, 2, 3):
             self.tick(t, minute)
         b.place = dict(FILLED, filled_shares=200, avg_fill_price=880.0)
-        trades = self.tick(t, 0, "2026-12-11")
+        # Two looks the next morning as well (issue #84); nothing is sent
+        # between them.
+        self.assertEqual(self.tick(t, 0, "2026-12-11"), [])
+        self.assertEqual(len(b.placed), 1)
+        trades = self.tick(t, 1, "2026-12-11")
         self.assertEqual([(x["action"], x["shares"]) for x in trades], [("SELL", 200)])
         self.assertEqual((b.placed[1]["shares"], "coid" in b.placed[1]), (200, False))
         self.assertEqual((t.positions, t.pending_orders), ({}, {}))
@@ -656,7 +660,10 @@ class LostBuyInTheExecutionsTests(_Case):
         b.positions = {"6758.T": 100}                        # filled at the broker
         for minute in (1, 2, 3):
             self.assertEqual(t.poll_pending_orders(at(minute)), [])
+        # The next day it is looked for twice more (issue #84), then given up.
         self.assertEqual(t.poll_pending_orders(at(0, "2026-12-11")), [])
+        self.assertIn("6758.T", t.pending_orders)
+        self.assertEqual(t.poll_pending_orders(at(1, "2026-12-11")), [])
         self.assertEqual((t.positions, t.pending_orders), ({}, {}))     # shares without a stop
         self.assertEqual(self.subjects()[1:], [
             "[kabu-trader] Live BUY still not confirmed: 6758.T",

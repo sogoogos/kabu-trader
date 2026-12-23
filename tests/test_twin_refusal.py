@@ -278,9 +278,17 @@ class TheFirstOrderEndedUnfilledTests(_Twin):
         self.assertEqual(len(b.requests), 2)
         self.assertIn(T, t.pending_orders)
         self.assertIn("Live SELL order cannot be looked for: 7203.T", self.titles())
-        trades = self.run_to(t, -60, -58, day="2026-12-11")
+        # The next morning (issue #84): looked for twice, then sent again
+        # under its id. The id is still taken, so that is refused, and the
+        # row the refusal leaves makes the two looks after it count: the
+        # order has ended, and the new SELL goes out under a new id.
+        self.assertEqual(self.run_to(t, -60, -58, day="2026-12-11"), [])
+        trades = self.run_to(t, -57, -56, day="2026-12-11")
         self.assertEqual([x["action"] for x in trades], ["SELL"])
-        self.assertEqual(len(b.requests), 3)
+        self.assertEqual([(r["coid"], r["taken"]) for r in b.requests],
+                         [("kt-1-100", True), ("kt-1-100", False), ("kt-1-100", False),
+                          ("kt-1-400", True)])
+        self.never_two_at_once(b)
 
     def test_rows_under_the_id_that_cannot_be_told_apart_are_no_ground(self):
         # Not seen and not expected: two rows under the id that both say
@@ -887,21 +895,21 @@ class HeldOverNightTests(_Twin):
         self.assertEqual((t.positions, t.pending_orders), ({}, {}))
         self.never_two_at_once(b)
 
-    def test_GAP_missing_from_the_first_morning_list_it_is_given_up_at_once(self):
-        # Written down, not solved, and the same in the code before this
-        # change: on its own day an order whose reply was lost gets its
-        # looks, half a minute apart. The morning after, one list that
-        # does not show it is enough to give it up (_resolve_past_day), and
-        # the next SELL is an ordinary one under a new id, which the broker
-        # cannot refuse as a twin. It is taken beside the first order.
+    def test_missing_from_the_first_morning_list_it_is_looked_for_again(self):
+        # Issue #84. One list that did not show it used to be enough to
+        # give it up the morning after, and the next SELL was an ordinary
+        # one under a new id: taken beside the first order (see
+        # test_held_overnight for the rest).
         b, t, first = self.evening()
         first["hidden"] = True               # the morning's first list does not have it yet
-        self.tick(t, -60, day="2026-12-11")
+        self.assertEqual(self.tick(t, -60, day="2026-12-11"), [])
         first["hidden"] = False
-        self.assertNotIn("A1", [o.get("order_id") for o in t.pending_orders.values()])
-        self.assertEqual(len(b.requests), 2)
-        self.assertEqual((b.requests[1]["coid"], b.requests[1]["taken"], b.requests[1]["working_beside"]),
-                         ("kt-1-200", True, 1))
+        self.assertIs(t.pending_orders[T]["unconfirmed"], True)
+        self.assertEqual(len(b.requests), 1)
+        self.assertEqual(self.tick(t, -59, day="2026-12-11"), [])
+        self.assertEqual(t.pending_orders[T]["order_id"], "A1")
+        self.assertEqual(len(b.requests), 1)
+        self.never_two_at_once(b)
 
 
 class Issue77Tests(_Twin):

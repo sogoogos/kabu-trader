@@ -191,6 +191,7 @@ class SellThatEndedUnseenTests(_Case):
             self.assertEqual(self.tick(t, minute), [])
         self.assertIn("7203.T", t.pending_orders)
         self.assertEqual(self.tick(t, 0, "2026-12-11"), [])
+        self.assertEqual(self.tick(t, 1, "2026-12-11"), [])  # the second list without it
         self.assertIn("7203.T", t.positions)                 # sold, and still in the ledger
         self.assertIn(GONE, self.subjects())
 
@@ -639,7 +640,10 @@ class BuyThatFilledUnseenTests(_Case):
         b.positions = {"6758.T": 100}
         for minute in (1, 2, 60):
             self.assertEqual(t.poll_pending_orders(at(minute)), [])
+        # The next day: two lists without it, half a minute apart (issue #84).
         self.assertEqual(t.poll_pending_orders(at(0, "2026-12-11")), [])
+        self.assertIn("6758.T", t.pending_orders)
+        self.assertEqual(t.poll_pending_orders(at(1, "2026-12-11")), [])
         self.assertEqual((t.positions, t.pending_orders), ({}, {}))
         self.assertIn("[kabu-trader] Live BUY order status unknown: 6758.T", self.subjects())
 
@@ -668,7 +672,9 @@ class GivenUpTheNextDayTests(_Case):
         b, t = self.working_sell(executions=[fill(price=885.0)])
         b.positions = {}
         t._executions_at["7203.T"] = at(0, "2026-12-11")     # read a moment ago
-        trades = t.poll_pending_orders(at(0, "2026-12-11"))
+        self.assertEqual(t.poll_pending_orders(at(0, "2026-12-11")), [])     # the first list
+        t._executions_at["7203.T"] = at(1, "2026-12-11")     # and again
+        trades = t.poll_pending_orders(at(1, "2026-12-11"))  # the second: given up
         self.assertEqual([(x["action"], x["shares"], x["price"]) for x in trades],
                          [("SELL", 100, 885.0)])
         self.assertEqual((t.positions, t.pending_orders), ({}, {}))
@@ -681,7 +687,10 @@ class GivenUpTheNextDayTests(_Case):
         b.executions = [fill(100, 885.0)]
         b.positions = {"7203.T": 200}
         t._executions_at["7203.T"] = at(0, "2026-12-11")     # read a moment ago
-        trades = t.poll_pending_orders(at(0, "2026-12-11"))
+        self.assertEqual(t.poll_pending_orders(at(0, "2026-12-11")), [])     # the first list
+        self.assertEqual(self.subjects(), [])
+        t._executions_at["7203.T"] = at(1, "2026-12-11")     # and again
+        trades = t.poll_pending_orders(at(1, "2026-12-11"))  # the second: given up
         self.assertEqual([(x["action"], x["shares"]) for x in trades], [("SELL", 100)])
         self.assertEqual(t.pending_orders, {})
         self.assertEqual(self.subjects(), [GONE])
@@ -691,6 +700,9 @@ class GivenUpTheNextDayTests(_Case):
     def test_nothing_found_ends_as_before(self):
         b, t = self.working_sell()
         self.assertEqual(t.poll_pending_orders(at(0, "2026-12-11")), [])
+        self.assertIn("7203.T", t.pending_orders)            # one list is not enough (#84)
+        self.assertEqual(self.subjects(), [])
+        self.assertEqual(t.poll_pending_orders(at(1, "2026-12-11")), [])
         self.assertEqual(t.pending_orders, {})
         self.assertEqual(self.subjects(), [GONE])
         self.assertIn("0/100 shares booked. No longer tracked; ledger left as is",
