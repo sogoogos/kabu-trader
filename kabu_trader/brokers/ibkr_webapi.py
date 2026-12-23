@@ -115,6 +115,50 @@ def _order_refused(exc: BaseException) -> bool:
     return name == "RuntimeError" and "was not given a positive reply" in text
 
 
+def _cancel_taken(data, order_id) -> bool:
+    """True if the body of the reply to a cancel request says that the
+    broker took the request for this order.
+
+    The acknowledgement is {"msg": "Request was submitted", "order_id":
+    ...}: that message, and the id of the order if one is given. (The
+    reference describes `msg` as the confirmation that the request was
+    submitted and `order_id` as a number.) A body that gives no message
+    counts by the order's own id alone.
+
+    Anything else is not an acknowledgement: a body with an `error`, an
+    empty body, a list, any other message ("Request was not submitted",
+    "Order cannot be cancelled") whatever id comes with it, and the right
+    message for another order's id.
+    """
+    if not isinstance(data, dict) or data.get("error"):
+        return False
+    answered = data.get("order_id")
+    if answered in (None, ""):
+        answered = data.get("orderId")
+    named = answered not in (None, "")
+    if named and str(answered).strip() != str(order_id).strip():
+        return False
+    msg = str(data.get("msg") or "").strip().rstrip(".").strip().lower()
+    if msg:
+        return msg == "request was submitted"
+    return named
+
+
+def _reply_summary(data) -> str:
+    """What a reply body says, for a log line or an error: the names of its
+    fields and what `msg` and `error` hold, cut short. Not the other
+    values: one of them is the account. Of a body that is not an object
+    only its kind and size, for the same reason."""
+    if not isinstance(data, dict):
+        size = len(data) if isinstance(data, (list, tuple, str, bytes)) else None
+        return f"a {type(data).__name__}" + ("" if size is None else f" of length {size}")
+    said = f"fields {sorted(str(k) for k in data)}"
+    for key in ("msg", "error"):
+        if data.get(key) not in (None, ""):
+            said += f", {key} {str(data[key])[:200]!r}"
+    return said
+
+
 @contextmanager
 def _sent_once(client):
     """ibind re-sends a request that timed out or lost its connection, up to
@@ -646,13 +690,47 @@ class IBKRWebAPIBroker:
         }
 
     def cancel_order(self, order_id) -> bool:
+        """Ask for the cancel of one order. True when the broker took the
+        request; raises when it did not, with what it answered.
+
+        True does not say that the order is cancelled: the reply only
+        acknowledges the request, and the caller has to follow the order
+        until it ends.
+
+        The reply is read (_cancel_taken). ibind raises for an HTTP error
+        only, and IBKR is documented to answer a refused order request with
+        HTTP 200 and the error in the body; any body that was not empty
+        used to count as success here, an error body included. Seen on the
+        live account, 2026-12-22: the reply to a cancel that was then seen
+        to cancel the order carried no `error` and either a message with
+        "submitted" in it or the order's id (which of the two was not
+        written down), and the cancel of an id that is no order is
+        answered HTTP 400 "OrderID ... doesn't exist" (ibind raises). An
+        accepted cancel whose reply is worded in a way _cancel_taken does
+        not know is therefore possible: it would raise here, and the
+        ledger would alert and find the order ended on its next check.
+        Either way what the broker answered is said (_reply_summary: the
+        names of the fields and the message, not the account).
+        """
         self._refuse_if_readonly(f"cancel of order {order_id}")
+        # The endpoint reads the id -1 as "every open order of the account".
+        if str(order_id).strip() in ("", "-1"):
+            raise ValueError(f"not an order id to cancel: {order_id!r}")
         client = self._ensure()
+        # Order endpoints reject a de-established brokerage session.
+        self._ensure_brokerage_session(client)
         with self._lock:
             res = client.cancel_order(str(order_id), account_id=self.account_id)
         data = res.data if hasattr(res, "data") else res
-        # Web API returns a confirmation dict; treat any non-error as success.
-        return bool(data)
+        said = _reply_summary(data)
+        if not _cancel_taken(data, order_id):
+            raise RuntimeError(
+                f"the broker did not take the cancel of order {order_id}; it "
+                f"answered {said}")
+        # In the log for every cancel (they are rare): the exact wording of
+        # the acknowledgement has not been written down yet.
+        print(f"IBKR cancel of order {order_id}: taken; the broker answered {said}")
+        return True
 
     # --- state queries ---
 
