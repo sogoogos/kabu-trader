@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import threading
 import time
 from contextlib import contextmanager
@@ -178,6 +179,161 @@ def _sent_once(client):
     finally:
         if switch:
             client._max_retries = saved
+
+
+_UNSET = object()
+# How much of one prompt text goes into its log line.
+_PROMPT_TEXT_MAX = 600
+# What an IBKR account id looks like, to keep any of them out of a log line.
+_ACCOUNT_LIKE = re.compile(r"\b[A-Z]{1,2}\d{6,9}\b")
+
+
+def _without_accounts(text: str, account_id=None) -> str:
+    """The text with the adapter's own account id, however it is written,
+    and anything else of the shape of an account id replaced."""
+    if account_id:
+        text = re.sub(re.escape(str(account_id)), "<account>", text, flags=re.IGNORECASE)
+    return _ACCOUNT_LIKE.sub("<account>", text)
+
+
+def _prompt_in(data) -> Optional[dict]:
+    """The confirmation prompt in the body of a reply to an order request
+    or to a confirming reply; None if it carries none. A prompt is what
+    ibind takes for one: a list whose first row has `message`. Kept of it:
+    the broker's ids for the message (`messageIds`), the texts, and the
+    names of the row's fields; of each no more than a few, and of the
+    ids and names no more than their first 40 characters."""
+    if not isinstance(data, list) or not data:
+        return None
+    first = data[0]
+    if not isinstance(first, dict) or "message" not in first:
+        return None
+    texts = first.get("message")
+    if not isinstance(texts, list):
+        texts = [] if texts in (None, "") else [texts]
+    ids = first.get("messageIds")
+    if not isinstance(ids, list):
+        ids = [] if ids in (None, "") else [ids]
+    return {
+        "ids": [str(i)[:40] for i in ids[:10]],
+        "texts": [str(t) for t in texts[:5]],
+        "fields": sorted(str(k)[:40] for k in first)[:20],
+        "answer": None,
+    }
+
+
+def _prompt_line(what: str, prompt: dict, account_id=None) -> str:
+    """The log line for one confirmation prompt: the order it came for, the
+    broker's ids for the message, the field names of the row, the answer,
+    and the texts, each on one line and cut at _PROMPT_TEXT_MAX characters.
+
+    The answer is the one the confirming reply was sent with; "(the reply
+    raised ...)" when that request did not come back, so that an answer
+    the broker took can be told from one whose fate is not known. Account
+    ids are taken out of the whole line (_without_accounts). Amounts are
+    not: the text is the broker's own and may name the value of the order
+    or a limit of the account."""
+    answer = prompt.get("answer")
+    if answer is None:
+        answered = "not answered"
+    else:
+        answered = ("answered yes" if answer is True else "answered no" if answer is False
+                    else "answered, but not with a yes or no that could be read")
+        if prompt.get("raised"):
+            answered += f" (the reply raised {prompt['raised']})"
+    texts = []
+    for text in prompt.get("texts") or []:
+        # Before the cut, which could leave a part of an id standing.
+        text = _without_accounts(" ".join(str(text).split()), account_id)
+        if len(text) > _PROMPT_TEXT_MAX:
+            text = (f"{text[:_PROMPT_TEXT_MAX]}"
+                    f" (+{len(text) - _PROMPT_TEXT_MAX} characters)")
+        texts.append(repr(text))
+    return _without_accounts(
+        f"IBKR order prompt for {what}: ids {prompt.get('ids') or []}, "
+        f"fields {prompt.get('fields') or []}, {answered}; "
+        f"it asked: {' | '.join(texts) if texts else 'nothing'}", account_id)
+
+
+@contextmanager
+def _prompts_logged(client, what: str, account_id=None):
+    """Logs every confirmation prompt the broker puts while the block
+    places an order, with the answer that went back (issue #54: the
+    prompts this account gets are not known, and a list of the ones to
+    confirm can only be made from what was seen).
+
+    It watches and changes nothing. ibind sends the order and each
+    confirming reply through the client's `post`; for the length of the
+    block that is a wrapper that passes every call on as it came, hands
+    back what came back, raises what was raised, and only looks at the
+    path and the body on the way. Whatever goes wrong in the looking or
+    the logging is dropped. The lines are printed when the block ends,
+    whether the order was placed or not: nothing is written in the middle
+    of an order. A client without a `post` of that kind is left alone."""
+    prompts: list = []
+    try:
+        own, real = vars(client), client.post
+    except Exception:
+        own, real = None, None
+    if own is None:
+        yield
+        return
+    had = own.get("post", _UNSET)
+
+    def post(*args, **kwargs):
+        path, answered = "", None
+        try:
+            path = str(args[0] if args else kwargs.get("path") or "")
+            if "/reply/" in path and prompts:
+                # The answer to the prompt before it (ibind takes them one
+                # at a time): noted before it is sent, so that a reply
+                # that is lost still shows what was answered.
+                answered = prompts[-1]
+                params = args[1] if len(args) > 1 else kwargs.get("params")
+                answer = params.get("confirmed") if isinstance(params, dict) else None
+                answered["answer"] = (answer if answer is True or answer is False
+                                      else "not readable")
+        except Exception:
+            pass
+        try:
+            result = real(*args, **kwargs)
+        except BaseException as e:
+            # The error goes on as it is; the line says that the answer
+            # may not have arrived, or not have left.
+            if answered is not None:
+                answered["raised"] = type(e).__name__
+            raise
+        try:
+            if path.endswith("/orders") or "/reply/" in path:
+                prompt = _prompt_in(result.data if hasattr(result, "data") else result)
+                if prompt is not None:
+                    prompts.append(prompt)
+        except Exception:
+            pass
+        return result
+
+    # Set and taken away in the instance's own namespace: a later call
+    # finds the class's `post` again, exactly as before.
+    own["post"] = post
+    try:
+        yield
+    finally:
+        if had is _UNSET:
+            own.pop("post", None)
+        else:
+            own["post"] = had
+        for prompt in prompts:
+            # Each line for itself: one that cannot be written does not
+            # take the others with it.
+            try:
+                line = _prompt_line(what, prompt, account_id)
+                try:
+                    print(line, flush=True)
+                except UnicodeError:
+                    print(line.encode("ascii", "backslashreplace").decode("ascii"),
+                          flush=True)
+            except Exception:
+                pass
 
 
 def _number(value) -> float:
@@ -513,6 +669,9 @@ class IBKRWebAPIBroker:
         prompt and answers it True. A QuestionType-only dict misses prompts that
         aren't enum members (e.g. the "Market Order Confirmation" warning), which
         then raise "No answer found" and reject the order.
+
+        Which prompts this account gets is not known yet (issue #54), so
+        each one is logged with its answer: see _prompts_logged.
         """
         return {"": True}
 
@@ -590,7 +749,9 @@ class IBKRWebAPIBroker:
             # does not say whether it did must not look like "not sent": the
             # ledger would send the order again on its next check.
             try:
-                with _sent_once(client):
+                with _sent_once(client), _prompts_logged(
+                        client, f"{action} {int(shares)} {ticker} ({coid})",
+                        self.account_id):
                     res = client.place_order(order, self._answers(), account_id=self.account_id)
             except Exception as e:
                 if _order_refused(e):
